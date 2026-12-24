@@ -1,8 +1,10 @@
 local Hop = {}
 
-local MAX_ATTEMPTS = 8
-local SEARCH_TIMEOUT = 10
-local TELEPORT_TIMEOUT = 12
+local SEARCH_TIMEOUT = 8
+local TELEPORT_TIMEOUT = 10
+local RETRY_DELAY = 0.35
+local REFRESH_DELAY = 1
+local RETRY_SERVER_AFTER = 18
 local RANGE_GRACE = 10
 
 local function boundPlayers(value, fallback)
@@ -16,6 +18,7 @@ function Hop.new(deps)
     local cancelled = false
     local requestedJob
     local failed = false
+    local pendingRejoin
     local status = deps.status
 
     local function matchingServers(data, tried, currentJob, minimum, maximum, premiumTarget, localIsPremium)
@@ -25,7 +28,7 @@ function Hop.new(deps)
             local id = record.id
             local population = tonumber(record.playing)
             local capacity = tonumber(record.maxPlayers)
-            if type(id) ~= "string" or id == "" or id == currentJob or tried[id]
+            if type(id) ~= "string" or id == "" or id == currentJob or (tried[id] and tried[id] > os.clock())
                 or not population or not capacity or population < 0 or population >= capacity then continue end
 
             local server = {id = id, playing = population, capacity = capacity}
@@ -58,9 +61,33 @@ function Hop.new(deps)
             done = true
         end)
         local deadline = os.clock() + SEARCH_TIMEOUT
-        while not cancelled and not done and os.clock() < deadline do task.wait(0.1) end
+        while not cancelled and not pendingRejoin and not done and os.clock() < deadline do task.wait(0.1) end
         if not done then pcall(task.cancel, requestThread) end
         return result
+    end
+
+    local function teleport(request, serverId)
+        requestedJob = {placeId = request.placeId, serverId = serverId}
+        failed = false
+        local ok, result = pcall(deps.join, request, serverId)
+        if ok and result ~= false then
+            local deadline = os.clock() + TELEPORT_TIMEOUT
+            while not cancelled and not failed and os.clock() < deadline do task.wait(0.1) end
+        end
+        requestedJob = nil
+    end
+
+    local function runRejoin(request)
+        for _ = 1, 3 do
+            if cancelled then return end
+            status("Rejoining…", "rejoin")
+            teleport(request, request.fromJob)
+            if not cancelled then task.wait(RETRY_DELAY) end
+        end
+        if not cancelled then
+            status("Couldn't rejoin this server.")
+            task.wait(3)
+        end
     end
 
     local function run(request)
@@ -68,15 +95,23 @@ function Hop.new(deps)
         local tried = {}
         local cursor
         local candidates = {}
-        for attempt = 1, MAX_ATTEMPTS do
-            if cancelled then return end
-            status(("Searching %d/%d · %d–%d players"):format(attempt, MAX_ATTEMPTS, request.minimum, request.maximum))
+        local attempt = 0
+        while not cancelled and not pendingRejoin do
+            attempt += 1
+            status(("Search %d · %d–%d players"):format(attempt, request.minimum, request.maximum))
             local response = requestPage(request.placeId, cursor)
-            if cancelled then return end
+            if cancelled or pendingRejoin then return end
+            local now = os.clock()
+            for id, retryAt in pairs(tried) do
+                if retryAt <= now then tried[id] = nil end
+            end
+            for id, entry in pairs(candidates) do
+                if entry.expiresAt <= now then candidates[id] = nil end
+            end
             if type(response) == "table" and type(response.data) == "table" then
                 for _, candidate in ipairs(response.data) do
                     if type(candidate) == "table" and type(candidate.id) == "string" then
-                        candidates[candidate.id] = candidate
+                        candidates[candidate.id] = {record = candidate, expiresAt = now + RETRY_SERVER_AFTER}
                     end
                 end
                 cursor = type(response.nextPageCursor) == "string" and response.nextPageCursor ~= ""
@@ -86,46 +121,46 @@ function Hop.new(deps)
             end
 
             local knownServers = {}
-            for _, candidate in pairs(candidates) do table.insert(knownServers, candidate) end
+            for _, candidate in pairs(candidates) do table.insert(knownServers, candidate.record) end
             local preferred, available = matchingServers(knownServers, tried, request.fromJob, request.minimum,
                 request.maximum, request.premiumTarget, request.localIsPremium)
             local selected = preferred[1]
             if not selected and os.clock() - start >= RANGE_GRACE then selected = available[1] end
             if selected then
-                tried[selected.id] = true
-                status(("Joining %d/%d players · attempt %d/%d"):format(
-                    selected.playing, selected.capacity, attempt, MAX_ATTEMPTS))
-                requestedJob = { placeId = request.placeId, serverId = selected.id }
-                failed = false
-                local ok, result = pcall(deps.join, request, selected.id)
-                if ok and result ~= false then
-                    local deadline = os.clock() + TELEPORT_TIMEOUT
-                    while not cancelled and not failed and os.clock() < deadline do task.wait(0.15) end
-                end
-                requestedJob = nil
-                if cancelled then return end
-                status(failed and "Teleport failed. Trying another server…" or "Retrying with another server…")
+                status(("Joining %d/%d players · attempt %d"):format(selected.playing, selected.capacity, attempt))
+                teleport(request, selected.id)
+                if cancelled or pendingRejoin then return end
+                tried[selected.id] = os.clock() + RETRY_SERVER_AFTER
+                status("Trying another server…")
             end
-            if attempt < MAX_ATTEMPTS then task.wait(1.5) end
+            task.wait(selected and RETRY_DELAY or (cursor and RETRY_DELAY or REFRESH_DELAY))
         end
-        return "No server joined. Try again from Server Hop."
     end
 
-    local function start(reason, minimum, maximum)
+    local function start(reason)
         if active or cancelled then return false end
         local request = deps.options()
         request.reason = reason
-        request.minimum = boundPlayers(minimum or request.minimum, 13)
-        request.maximum = math.max(request.minimum, boundPlayers(maximum or request.maximum, 24))
+        request.minimum = boundPlayers(request.minimum, 13)
+        request.maximum = math.max(request.minimum, boundPlayers(request.maximum, 24))
         request.premiumTarget = math.max(0, tonumber(request.premiumTarget) or 0)
         active = true
         task.defer(function()
-            local ok, message = pcall(run, request)
-            requestedJob = nil
-            if not ok then message = "Server search stopped. Try again from Server Hop." end
-            if message and not cancelled then
-                status(message)
-                task.wait(4)
+            while not cancelled do
+                if pendingRejoin then
+                    local ok, err = pcall(runRejoin, pendingRejoin)
+                    requestedJob = nil
+                    pendingRejoin = nil
+                    if not ok then warn("[PLS DONATE] Rejoin stopped:", err) end
+                    if request.reason == "booth-update" then break end
+                else
+                    local ok, err = pcall(run, request)
+                    requestedJob = nil
+                    if not ok then
+                        warn("[PLS DONATE] Retrying server search:", err)
+                        task.wait(REFRESH_DELAY)
+                    end
+                end
             end
             active = false
             if not cancelled then status(nil) end
@@ -139,7 +174,15 @@ function Hop.new(deps)
         failed = true
     end
 
-    return {start = start, onFailure = onFailure, stop = function() cancelled = true end}
+    local function rejoin(placeId, serverId)
+        if cancelled or pendingRejoin or serverId == "" then return false end
+        pendingRejoin = {placeId = placeId, fromJob = serverId, rejoin = true}
+        status("Rejoining…", "rejoin")
+        if not active then start("booth-update") end
+        return true
+    end
+
+    return {start = start, rejoin = rejoin, onFailure = onFailure, stop = function() cancelled = true end}
 end
 
 function Hop.takeArrival(data, userId, placeId, jobId, now)
