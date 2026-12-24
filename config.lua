@@ -2,6 +2,7 @@ local Config = {
 	defaults = {
 		textUpdateToggle = true,
 		customBoothText = "Please help me reach my goal! || Goal: $G",
+		boothTextLegacy = false,
 		goalBarHeaderText = "GOAL $G",
 		goalBarColor = "blue",
 		standingPosition = "Front",
@@ -21,6 +22,7 @@ local Config = {
 		notifyPerHopToggle = false,
 		antiAfkToggle = false,
 		spinSet = false,
+		jumpOnDonation = false,
 		spinSpeedMultiplier = 0.25,
 		serverHopToggle = true,
 		serverHopDelay = 15,
@@ -78,6 +80,7 @@ function Config.create(dependencies)
 	local getClaimedBoothSlot = dependencies.getClaimedBoothSlot or function() return nil end
 	local getBoothTargetCFrameForStand = assert(dependencies.getBoothTargetCFrameForStand, "booth target helper is required")
 	local sendChatMessage = assert(dependencies.sendChatMessage, "chat sender is required")
+	local isDonationJumpActive = dependencies.isDonationJumpActive or function() return false end
 	local antiAfkConnection
 	local currentHelicopterSpinTask
 	local currentAstronautIdleTrack
@@ -361,13 +364,16 @@ function Config.create(dependencies)
 					heliBody.AngularVelocity = Vector3.new(0, HELICOPTER_IDLE_SPIN_SPEED, 0)
 				end
 				pcall(function()
-					root.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+					local verticalVelocity = isDonationJumpActive() and root.AssemblyLinearVelocity.Y or 0
+					root.AssemblyLinearVelocity = Vector3.new(0, verticalVelocity, 0)
 					root.AssemblyAngularVelocity = Vector3.new(0, 0, 0)
 				end)
 				task.wait()
 			end
 		end)
-		pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
+		if not isDonationJumpActive() then
+			pcall(function() root.AssemblyLinearVelocity = Vector3.new(0, 0, 0) end)
+		end
 	end
 
 			local function performHelicopterBurst(raisedAmount, spinSpeed, spinDuration, burstConfig)
@@ -706,6 +712,7 @@ function Config.create(dependencies)
 
 			return {
 				applySpinDonation = applySpinDonation,
+				preservesDonationJumpVelocity = true,
 				addDonationAnimSpeed = addDonationAnimSpeed,
 				applySpinState = applySpinState,
 				applyCurrentAnimSpeed = applyCurrentAnimSpeed,
