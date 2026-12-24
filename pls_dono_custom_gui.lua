@@ -19,6 +19,80 @@ if not LocalPlayer then
 end
 
 local SharedEnv = (type(getgenv) == "function" and getgenv()) or _G
+local function cloneRef(v)
+    if type(cloneref) == "function" then
+        return cloneref(v)
+    end
+    return v
+end
+
+local function resolveGuiParent()
+    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
+    if playerGui then
+        return playerGui
+    end
+
+    local ok, coreGui = pcall(function()
+        return cloneRef(game:GetService("CoreGui"))
+    end)
+    if ok and coreGui then
+        return coreGui
+    end
+
+    return nil
+end
+
+local GuiParent = resolveGuiParent()
+if not GuiParent then
+    return
+end
+
+if GuiParent:FindFirstChild("PlsDonoLoading") or (SharedEnv.PLS_DONO_CUSTOM_GUI_LOADED and GuiParent:FindFirstChild("PlsDonoCustomGui")) then
+    return
+end
+
+-- Recover gracefully if a previous run crashed before creating the UI.
+SharedEnv.PLS_DONO_CUSTOM_GUI_LOADED = nil
+SharedEnv.PLS_DONO_CUSTOM_GUI_LOADED = true
+
+local startupGui = Instance.new("ScreenGui")
+startupGui.Name = "PlsDonoLoading"
+startupGui.IgnoreGuiInset = true
+startupGui.ResetOnSpawn = false
+startupGui.DisplayOrder = 55
+
+local loadingCard = Instance.new("CanvasGroup")
+loadingCard.Name = "LoadingCard"
+loadingCard.AnchorPoint = Vector2.new(0.5, 0.5)
+loadingCard.Position = UDim2.fromScale(0.5, 0.5)
+loadingCard.Size = UDim2.fromOffset(150, 150)
+loadingCard.BackgroundColor3 = Color3.fromRGB(29, 29, 29)
+loadingCard.Parent = startupGui
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 17)
+corner.Parent = loadingCard
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(140, 140, 140)
+stroke.Parent = loadingCard
+local loadingText = Instance.new("TextLabel")
+loadingText.Name = "LoadingTitle"
+loadingText.BackgroundTransparency = 1
+loadingText.Size = UDim2.fromScale(1, 1)
+loadingText.TextColor3 = Color3.fromRGB(248, 248, 248)
+loadingText.Font = Enum.Font.BuilderSansBold
+loadingText.TextSize = 19
+loadingText.Text = "PLS DONATE 💸"
+loadingText.Parent = loadingCard
+startupGui.Parent = GuiParent
+
+local function startupFailed(detail)
+    warn("[PLS DONATE] Could not start:", detail)
+    loadingText.Text = "Could not load.\nTry again."
+    loadingText.TextSize = 15
+    SharedEnv.PLS_DONO_CUSTOM_GUI_LOADED = nil
+    task.delay(3, function() startupGui:Destroy() end)
+end
+
 local DEFAULT_PLS_DONATE_PLACE_ID = 8737602449
 local VC_PLS_DONATE_PLACE_ID = 8943844393
 local EXTRA_PLS_DONATE_PLACE_ID = 127213917680436
@@ -63,18 +137,18 @@ local configModuleOk, ConfigModule = pcall(function()
     return module
 end)
 if not configModuleOk then
-    warn("Could not load PLS DONATE config module:", ConfigModule)
+    startupFailed(ConfigModule)
     return
 end
 
 local uiOk, UIModule = pcall(loadModule, "pls_dono_ui.lua")
 local hopOk, HopModule = pcall(loadModule, "pls_dono_hop.lua")
 if not uiOk or type(UIModule) ~= "table" or type(UIModule.create) ~= "function" then
-    warn("[PLS DONATE] Could not load UI module:", UIModule)
+    startupFailed(UIModule)
     return
 end
 if not hopOk or type(HopModule) ~= "table" or type(HopModule.new) ~= "function" then
-    warn("[PLS DONATE] Could not load hop module:", HopModule)
+    startupFailed(HopModule)
     return
 end
 
@@ -129,29 +203,6 @@ local function normalizeMessageList(value, fallback)
     return normalized
 end
 
-local function cloneRef(v)
-    if type(cloneref) == "function" then
-        return cloneref(v)
-    end
-    return v
-end
-
-local function resolveGuiParent()
-    local playerGui = LocalPlayer:FindFirstChildOfClass("PlayerGui") or LocalPlayer:WaitForChild("PlayerGui", 10)
-    if playerGui then
-        return playerGui
-    end
-
-    local ok, coreGui = pcall(function()
-        return cloneRef(game:GetService("CoreGui"))
-    end)
-    if ok and coreGui then
-        return coreGui
-    end
-
-    return nil
-end
-
 local sendChatMessage
 local serverHopNow
 local suppressBoothTextAutoApply = (type(SharedEnv.PLS_DONO_BOOTH_TEXT_SUPPRESS) == "boolean" and SharedEnv.PLS_DONO_BOOTH_TEXT_SUPPRESS) or false
@@ -188,15 +239,8 @@ local function queueScriptOnTeleport()
     return false
 end
 
-local function rejoinAfterUserBoothUpdate()
-    suppressBoothTextAutoApply = true
-    SharedEnv.PLS_DONO_BOOTH_TEXT_SUPPRESS = true
-    queueScriptOnTeleport()
-
-    task.delay(5, function()
-        if serverHopNow then serverHopNow("booth-update") end
-    end)
-end
+local rejoinAfterUserBoothUpdate
+local showHopStatus
 
 local function cleanupWorkspaceCollisionModels()
     local names = {
@@ -227,19 +271,6 @@ local function watchWorkspaceCollisionModelCleanup()
         end
     end)
 end
-
-local GuiParent = resolveGuiParent()
-if not GuiParent then
-    return
-end
-
-if SharedEnv.PLS_DONO_CUSTOM_GUI_LOADED and GuiParent:FindFirstChild("PlsDonoCustomGui") then
-    return
-end
-
--- Recover gracefully if a previous run crashed before creating the UI.
-SharedEnv.PLS_DONO_CUSTOM_GUI_LOADED = nil
-SharedEnv.PLS_DONO_CUSTOM_GUI_LOADED = true
 
 local SETTINGS_FILE = "plsdono_custom_settings.json"
 local SETTINGS_BACKUP_FILE = "plsdono_custom_settings_backup.json"
@@ -602,7 +633,6 @@ local lastHopTick = 0
 local hopTimerResetTick = tick()
 local lastDonationTick = 0
 local donationHopBlockSeconds = 1.2
-local showHopStatus
 
 local function parseIdFromTemplate(tmpl)
     if not tmpl then
@@ -1141,8 +1171,8 @@ local function choosePlaceId()
 end
 
 local hop = HopModule.new({
-    status = function(message)
-        if showHopStatus then showHopStatus(message) end
+    status = function(message, mode)
+        if showHopStatus then showHopStatus(message, mode) end
     end,
     options = function()
         return {
@@ -1162,7 +1192,10 @@ local hop = HopModule.new({
     end,
     join = function(job, serverId)
         queueScriptOnTeleport()
-        TeleportService:TeleportToPlaceInstance(job.placeId, serverId, LocalPlayer, "", {
+        if job.rejoin then
+            return TeleportService:TeleportToPlaceInstance(job.placeId, serverId, LocalPlayer)
+        end
+        return TeleportService:TeleportToPlaceInstance(job.placeId, serverId, LocalPlayer, "", {
             plsDonoHop = {
                 fromJob = job.fromJob,
                 serverId = serverId,
@@ -1174,6 +1207,17 @@ local hop = HopModule.new({
     end,
 })
 serverHopNow = hop.start
+
+rejoinAfterUserBoothUpdate = function()
+    if game.JobId == "" then
+        notify("Booth Text", "Rejoining requires a live server.", 4, "booth-rejoin-failed", 1)
+        return
+    end
+    suppressBoothTextAutoApply = true
+    if not hop.rejoin(game.PlaceId, game.JobId) then
+        notify("Booth Text", "Could not start rejoin.", 4, "booth-rejoin-failed", 1)
+    end
+end
 
 local teleportFailureConnection = TeleportService.TeleportInitFailed:Connect(function(player, _, _, placeId, options)
     if player ~= LocalPlayer then return end
@@ -1446,7 +1490,14 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.DisplayOrder = 50
 gui.Parent = GuiParent
 
-local shell = UIModule.create(gui)
+local shellOk, shell = pcall(UIModule.create, gui)
+if not shellOk then
+    gui:Destroy()
+    hop.stop()
+    teleportFailureConnection:Disconnect()
+    startupFailed(shell)
+    return
+end
 showHopStatus = shell.showHopStatus
 gui.Destroying:Connect(function()
     teleportFailureConnection:Disconnect()
@@ -1553,7 +1604,7 @@ local function createToggle(parent, text, key)
         settings[key] = settings[key] ~= true
         button.Text = settings[key] and "ON" or "OFF"
         saveSettings()
-        if settingHandlers[key] then pcall(settingHandlers[key], settings[key]) end
+        if settingHandlers[key] then pcall(settingHandlers[key], settings[key], true) end
     end)
 end
 
@@ -1569,7 +1620,8 @@ local featuresOk, features = pcall(function()
     })
 end)
 if not featuresOk then
-    warn("[PLS DONATE] Config module feature initialization failed:", features)
+    gui:Destroy()
+    startupFailed(features)
     return
 end
 
@@ -1594,7 +1646,8 @@ local requiredFeatureMethods = {
 }
 for _, methodName in ipairs(requiredFeatureMethods) do
     if type(features) ~= "table" or type(features[methodName]) ~= "function" then
-        warn("[PLS DONATE] Config module is missing feature method:", methodName)
+        gui:Destroy()
+        startupFailed("Config module is missing " .. methodName)
         return
     end
 end
@@ -1750,9 +1803,10 @@ settingHandlers = {
         settings.plusMemberTarget = math.max(0, tonumber(value) or 3)
         saveSettings()
     end,
-    plusHopToggle = function(value)
+    plusHopToggle = function(value, userInitiated)
         settings.plusHopToggle = value == true
         saveSettings()
+        if userInitiated and settings.plusHopToggle then requestServerHop("plus-hop") end
     end,
     vcServerHopToggle = function(value)
         if value then
@@ -1819,11 +1873,12 @@ local function createTextBox(parent, text, key, numeric)
     end)
 end
 
-local function createPlainTextBox(parent, placeholder, key, height, multiline)
+local function createPlainTextBox(parent, placeholder, key, height, multiline, explicitApply)
     local row = Instance.new("Frame")
     row.BackgroundTransparency = 1
     local boxHeight = math.max(38, tonumber(height) or 38)
     row.Size = UDim2.new(1, 0, 0, boxHeight + 6)
+    row.LayoutOrder = #parent:GetChildren()
     row.Parent = parent
 
     local box = Instance.new("TextBox")
@@ -1846,40 +1901,15 @@ local function createPlainTextBox(parent, placeholder, key, height, multiline)
     boxStroke.Color = THEME.edge
     boxStroke.Parent = box
 
-    local liveUpdateRevision = 0
-    if key == "customBoothText" then
-        box:GetPropertyChangedSignal("Text"):Connect(function()
+    if not explicitApply then
+        box.FocusLost:Connect(function()
             settings[key] = tostring(box.Text or "")
-            liveUpdateRevision += 1
-            local revision = liveUpdateRevision
-
-            task.delay(0.35, function()
-                if revision ~= liveUpdateRevision then
-                    return
-                end
-
-                saveSettings()
-
-                if #settings[key] > 221 then
-                    return
-                end
-
-                if not suppressBoothTextAutoApply and settings.textUpdateToggle and tostring(settings[key]) ~= "" and updateBoothTextNow then
-                    pcall(function()
-                        updateBoothTextNow()
-                    end)
-                end
-            end)
+            saveSettings()
+            if settingHandlers[key] then
+                pcall(settingHandlers[key], settings[key])
+            end
         end)
     end
-
-    box.FocusLost:Connect(function()
-        settings[key] = tostring(box.Text or "")
-        saveSettings()
-        if settingHandlers[key] then
-            pcall(settingHandlers[key], settings[key])
-        end
-    end)
 
     return box
 end
@@ -1946,6 +1976,7 @@ local function createMessageDropdown(parent, text, key, fallback)
     local row = Instance.new("Frame")
     row.BackgroundTransparency = 1
     row.Size = UDim2.new(1, 0, 0, 30)
+    row.LayoutOrder = #parent:GetChildren()
     row.Parent = parent
 
     local baseHeight = 30
@@ -2080,15 +2111,12 @@ local function createButton(parent, text, callback)
 end
 
 local function createSlider(parent, text, key, minVal, maxVal)
-    local row = Instance.new("Frame")
-    row.BackgroundTransparency = 1
-    row.Size = UDim2.new(1, 0, 0, 44)
-    row.Parent = parent
+    local row = controlCard(parent, 62)
 
     local lbl = Instance.new("TextLabel")
     lbl.BackgroundTransparency = 1
     lbl.Size = UDim2.new(1, 0, 0, 16)
-    lbl.Position = UDim2.new(0, 0, 0, 0)
+    lbl.Position = UDim2.fromOffset(12, 9)
     lbl.Font = UI_FONT
     lbl.TextSize = 12
     lbl.TextXAlignment = Enum.TextXAlignment.Left
@@ -2096,8 +2124,8 @@ local function createSlider(parent, text, key, minVal, maxVal)
     lbl.Parent = row
 
     local track = Instance.new("Frame")
-    track.Size = UDim2.new(1, 0, 0, 8)
-    track.Position = UDim2.new(0, 0, 0, 26)
+    track.Size = UDim2.new(1, -30, 0, 8)
+    track.Position = UDim2.fromOffset(15, 39)
     track.BackgroundColor3 = THEME.surface
     track.BorderSizePixel = 0
     track.Parent = row
@@ -2189,10 +2217,11 @@ local function createInfoLabel(parent, text)
     label.Font = UI_FONT
     label.TextSize = 12
     label.TextXAlignment = Enum.TextXAlignment.Left
-    label.TextColor3 = THEME.muted
+    label.TextColor3 = THEME.text
     label.TextWrapped = true
     label.AutomaticSize = Enum.AutomaticSize.Y
     label.Text = tostring(text)
+    label.LayoutOrder = #parent:GetChildren()
     label.Parent = parent
     return label
 end
@@ -2206,75 +2235,70 @@ local function buildSettingsTabs()
     local webhookTab = createTab("Webhook", localized("tabWebhook"))
     local serverTab = createTab("Server Hop", localized("tabServerHop"))
 
+    local function section(parent, text)
+        local heading = createInfoLabel(parent, text)
+        heading.Font = UI_FONT
+        heading.TextSize = 17
+        heading.LayoutOrder = #parent:GetChildren()
+        local padding = Instance.new("UIPadding")
+        padding.PaddingTop = UDim.new(0, 6)
+        padding.PaddingLeft = UDim.new(0, 3)
+        padding.Parent = heading
+    end
+
     local boothSection = boothTab
+    section(boothSection, "Booth Text")
+    local boothTextBox = createPlainTextBox(boothSection, localized("boothTextPlaceholder"), "customBoothText", 68, true, true)
+    local function applyBoothEdit(text)
+        if #text > 221 then
+            notify("Booth Text", "Use 221 characters or fewer.", 4, "booth-text-limit", 1)
+            return
+        end
+        settings.customBoothText = text
+        saveSettings()
+        suppressBoothTextAutoApply = false
+        SharedEnv.PLS_DONO_BOOTH_TEXT_SUPPRESS = false
+        local sent, mode = updateBoothTextNow(true)
+        if sent then
+            boothTextBox.Text = text
+            rejoinAfterUserBoothUpdate()
+        elseif mode == "local-preview-only" then
+            notify("Booth Text", "Saved locally. The update could not be sent.", 4, "booth-text-preview", 2)
+        else
+            notify("Booth Text", "Could not update booth text.", 4, "booth-text-fail", 2)
+        end
+    end
+    createButton(boothSection, "Update & Rejoin", function() applyBoothEdit(boothTextBox.Text) end)
     createToggle(boothSection, localized("textUpdate"), "textUpdateToggle")
+    createInfoLabel(boothSection, localized("boothTextTokens"))
+
+    section(boothSection, "Goal Bar")
     createDropdown(boothSection, localized("goalBarColor"), "goalBarColor", {"green", "blue", "red", "orange", "purple"})
-    local boothTextBox
-    createInfoLabel(boothSection, localized("goalBarHeader"))
     local goalBarHeaderBox = createPlainTextBox(boothSection, "GOAL $G", "goalBarHeaderText", 38, false)
     createInfoLabel(boothSection, localized("goalBarHint"))
-    createButton(boothSection, localized("pasteGoalBar"), function()
-        settings.goalBarHeaderText = tostring(goalBarHeaderBox.Text or settings.goalBarHeaderText or "GOAL $G")
-        local nextText = buildGoalBarTemplate()
-        if #nextText > 221 then
-            notify("Goal Bar", "Goal bar template is too long for the booth.", 4, "goal-bar-limit", 1)
-            return
-        end
-        settings.customBoothText = nextText
-        saveSettings()
-        suppressBoothTextAutoApply = false
-        SharedEnv.PLS_DONO_BOOTH_TEXT_SUPPRESS = false
-        local ok, mode = updateBoothTextNow(true)
-        if ok then
-            boothTextBox.Text = nextText
-            notify("Goal Bar", "Goal bar pasted onto the booth.", 4, "goal-bar-ok", 1)
-        elseif mode == "local-preview-only" then
-            boothTextBox.Text = nextText
-            notify("Goal Bar", "Preview updated, waiting for remote confirmation.", 4, "goal-bar-preview", 2)
-        else
-            notify("Goal Bar", "Could not paste the goal bar yet.", 4, "goal-bar-fail", 2)
-        end
-        task.defer(rejoinAfterUserBoothUpdate)
+    createButton(boothSection, "Apply Goal Bar & Rejoin", function()
+        settings.goalBarHeaderText = goalBarHeaderBox.Text
+        applyBoothEdit(buildGoalBarTemplate())
     end)
-    createInfoLabel(boothSection, localized("customBoothText"))
-    boothTextBox = createPlainTextBox(boothSection, localized("boothTextPlaceholder"), "customBoothText", 56, true)
-    createInfoLabel(boothSection, localized("boothTextTokens"))
-    createInfoLabel(boothSection, localized("textColors"))
-    createButton(boothSection, localized("update"), function()
-        local nextText = tostring(boothTextBox.Text or "")
-        if #nextText > 221 then
-            boothTextBox.Text = "Character limit reached"
-            notify("Booth Text", "Character limit reached.", 4, "booth-text-limit", 1)
-            return
-        end
 
-        settings.customBoothText = nextText
-        saveSettings()
-        suppressBoothTextAutoApply = false
-        SharedEnv.PLS_DONO_BOOTH_TEXT_SUPPRESS = false
-        local ok, mode = updateBoothTextNow(true)
-        if ok then
-            notify("Booth Text", "Booth text updated.", 4, "booth-text-ok", 1)
-        elseif mode == "local-preview-only" then
-            notify("Booth Text", "Preview updated, waiting for remote confirmation.", 4, "booth-text-preview", 2)
-        else
-            notify("Booth Text", "Could not update booth text yet.", 4, "booth-text-fail", 2)
-        end
-        task.defer(rejoinAfterUserBoothUpdate)
-    end)
+    section(boothSection, "Character Placement")
     createDropdown(boothSection, localized("standingPosition"), "standingPosition", {"Front", "Left", "Right", "Behind"})
     createDropdown(boothSection, localized("boothMovementMode"), "boothMovementMode", {"Teleport", "Walk"})
 
     do
         local mainSection = mainTab
-        createToggle(mainSection, localized("helicopter"), "helicopterEnabled")
-        createToggle(mainSection, localized("spin"), "spinSet")
+        section(mainSection, "On Donation")
         createToggle(mainSection, localized("donationJump"), "jumpOnDonation")
-        createToggle(mainSection, localized("antiAfk"), "antiAfkToggle")
+        createToggle(mainSection, localized("spin"), "spinSet")
+        createTextBox(mainSection, "Spin Speed Mult.", "spinSpeedMultiplier", true)
+        createToggle(mainSection, localized("helicopter"), "helicopterEnabled")
+        section(mainSection, "Emotes")
         createDropdown(mainSection, localized("catalogEmote"), "catalogEmote", ConfigModule.emoteOptions)
         animSpeedSliderUpdate = createSlider(mainSection, localized("animSpeed"), "animSpeedSetting", 1, 100)
         createTextBox(mainSection, localized("animSpeedMultiplier"), "animSpeedMultiplier", true)
         createToggle(mainSection, localized("animSpeedPerRobux"), "animSpeedPerRobux")
+        section(mainSection, "Utilities")
+        createToggle(mainSection, localized("antiAfk"), "antiAfkToggle")
         createTextBox(mainSection, localized("testDonationAmount"), "testDonationAmount", true)
         createButton(mainSection, localized("testDonation"), function()
             local amount = math.max(1, math.floor(tonumber(settings.testDonationAmount) or 6))
@@ -2285,48 +2309,58 @@ local function buildSettingsTabs()
 
     do
         local chatSection = chatTab
+        section(chatSection, "Thank You Messages")
         createToggle(chatSection, localized("autoThanks"), "autoThanks")
         createTextBox(chatSection, localized("thanksDelay"), "thanksDelay", true)
         createMessageDropdown(chatSection, localized("thanksMessages"), "thanksMessage", "Thank you")
+        section(chatSection, "Begging Messages")
         createToggle(chatSection, localized("autoBeg"), "autoBeg")
         createTextBox(chatSection, localized("begDelay"), "begDelay", true)
         createMessageDropdown(chatSection, localized("begMessages"), "begMessage", "Please donate")
     end
 
-do
-    local webhookSection = webhookTab
-    createToggle(webhookSection, localized("webhookEnabled"), "webhookToggle")
-    createTextBox(webhookSection, localized("webhookUrl"), "webhookBox", false)
-    createToggle(webhookSection, localized("notifyPerHop"), "notifyPerHopToggle")
-end
+    do
+        local webhookSection = webhookTab
+        section(webhookSection, "Discord Destination")
+        createTextBox(webhookSection, localized("webhookUrl"), "webhookBox", false)
+        section(webhookSection, "Alerts")
+        createToggle(webhookSection, "Donation Alerts", "webhookToggle")
+        createToggle(webhookSection, "Server Hop Alerts", "notifyPerHopToggle")
+    end
 
-do
-    local serverSection = serverTab
-    createToggle(serverSection, localized("autoServerHop"), "serverHopToggle")
-    createTextBox(serverSection, localized("serverHopDelay"), "serverHopDelay", true)
-    createTextBox(serverSection, localized("minPlayers"), "minPlayerCount", true)
-    createTextBox(serverSection, localized("maxPlayers"), "maxPlayerCount", true)
-    createToggle(serverSection, localized("smallServer"), "populationHopToggle")
-    createTextBox(serverSection, localized("smallThreshold"), "populationHopThreshold", true)
-    createToggle(serverSection, localized("plusHop"), "plusHopToggle")
-    createTextBox(serverSection, localized("plusMemberTarget"), "plusMemberTarget", true)
-    createToggle(serverSection, localized("modEvader"), "modEvader")
-    createButton(serverSection, localized("serverHopNow"), function()
-        requestServerHop("manual-button")
-    end)
+    do
+        local serverSection = serverTab
+        section(serverSection, "Find a Server")
+        createButton(serverSection, localized("serverHopNow"), function() requestServerHop("manual-button") end)
+        createTextBox(serverSection, localized("minPlayers"), "minPlayerCount", true)
+        createTextBox(serverSection, localized("maxPlayers"), "maxPlayerCount", true)
+        createToggle(serverSection, localized("vcServerHop"), "vcServerHopToggle")
 
-    -- VC Server Hop
-    createToggle(serverSection, localized("vcServerHop"), "vcServerHopToggle")
-end
+        section(serverSection, "Automatic Hops")
+        createToggle(serverSection, localized("autoServerHop"), "serverHopToggle")
+        createTextBox(serverSection, localized("serverHopDelay"), "serverHopDelay", true)
+        createToggle(serverSection, localized("smallServer"), "populationHopToggle")
+        createTextBox(serverSection, localized("smallThreshold"), "populationHopThreshold", true)
+
+        section(serverSection, "Server Preferences")
+        createToggle(serverSection, localized("plusHop"), "plusHopToggle")
+        createTextBox(serverSection, localized("plusMemberTarget"), "plusMemberTarget", true)
+        createToggle(serverSection, localized("modEvader"), "modEvader")
+    end
 
 end
 
 cleanupWorkspaceCollisionModels()
 watchWorkspaceCollisionModelCleanup()
 
-buildSettingsTabs()
+local tabsOk, tabsError = pcall(buildSettingsTabs)
+if not tabsOk then
+    gui:Destroy()
+    startupFailed(tabsError)
+    return
+end
 shell.selectTab("Main")
-shell.window.Visible = true
+shell.reveal(startupGui)
 task.defer(reportServerHopArrival)
 
 task.spawn(function()
