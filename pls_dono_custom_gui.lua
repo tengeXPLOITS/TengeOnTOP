@@ -1,3 +1,5 @@
+local bundledModules, bundledAutoexecSource = ...
+
 repeat
     task.wait()
 until game:IsLoaded()
@@ -7,7 +9,6 @@ local HttpService = game:GetService("HttpService")
 local UserInputService = game:GetService("UserInputService")
 local TeleportService = game:GetService("TeleportService")
 local RunService = game:GetService("RunService")
-local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Workspace = game:GetService("Workspace")
 local StarterGui = game:GetService("StarterGui")
@@ -29,31 +30,51 @@ local DEFAULT_CONFIG_MODULE_URL = "https://raw.githubusercontent.com/tengeXPLOIT
 if type(SharedEnv.PLS_DONO_AUTOEXEC_URL) ~= "string" or SharedEnv.PLS_DONO_AUTOEXEC_URL == "" then
     SharedEnv.PLS_DONO_AUTOEXEC_URL = DEFAULT_AUTOEXEC_URL
 end
-if type(SharedEnv.PLS_DONO_AUTOEXEC_SOURCE) ~= "string" or SharedEnv.PLS_DONO_AUTOEXEC_SOURCE == "" then
+if type(bundledAutoexecSource) == "string" then
+    SharedEnv.PLS_DONO_AUTOEXEC_SOURCE = bundledAutoexecSource
+elseif type(SharedEnv.PLS_DONO_AUTOEXEC_SOURCE) ~= "string" or SharedEnv.PLS_DONO_AUTOEXEC_SOURCE == "" then
     SharedEnv.PLS_DONO_AUTOEXEC_SOURCE = "loadstring(game:HttpGet('" .. SharedEnv.PLS_DONO_AUTOEXEC_URL .. "'))()"
 end
 if type(SharedEnv.PLS_DONO_CONFIG_URL) ~= "string" or SharedEnv.PLS_DONO_CONFIG_URL == "" then
     SharedEnv.PLS_DONO_CONFIG_URL = DEFAULT_CONFIG_MODULE_URL
 end
 
+local function loadModule(fileName, inlineSource, url)
+    local source = type(bundledModules) == "table" and bundledModules[fileName] or inlineSource
+    if not source and type(readfile) == "function" then
+        local readOk, localSource = pcall(readfile, fileName)
+        if readOk and type(localSource) == "string" and localSource ~= "" then source = localSource end
+    end
+    if not source then
+        source = game:HttpGet(url or DEFAULT_CONFIG_MODULE_URL:gsub("config%.lua$", fileName))
+    end
+    local chunk, compileError = loadstring(source, "@" .. fileName)
+    assert(chunk, compileError)
+    return chunk()
+end
+
 local TextChatService = game:GetService("TextChatService")
 local CONFIG_MODULE_URL = SharedEnv.PLS_DONO_CONFIG_URL or DEFAULT_CONFIG_MODULE_URL
 local configModuleOk, ConfigModule = pcall(function()
-    local source
-    if type(SharedEnv.PLS_DONO_CONFIG_SOURCE) == "string" and SharedEnv.PLS_DONO_CONFIG_SOURCE ~= "" then
-        source = SharedEnv.PLS_DONO_CONFIG_SOURCE
-    else
-        source = game:HttpGet(CONFIG_MODULE_URL)
-    end
-
-    local chunk, compileError = loadstring(source)
-    assert(chunk, compileError)
-    local module = chunk()
+    local override = SharedEnv.PLS_DONO_CONFIG_SOURCE
+    if type(override) ~= "string" or override == "" then override = nil end
+    local module = loadModule("config.lua", override, CONFIG_MODULE_URL)
     assert(type(module) == "table" and type(module.defaults) == "table" and type(module.create) == "function" and type(module.emoteOptions) == "table", "config module has an invalid interface")
     return module
 end)
 if not configModuleOk then
     warn("Could not load PLS DONATE config module:", ConfigModule)
+    return
+end
+
+local uiOk, UIModule = pcall(loadModule, "pls_dono_ui.lua")
+local hopOk, HopModule = pcall(loadModule, "pls_dono_hop.lua")
+if not uiOk or type(UIModule) ~= "table" or type(UIModule.create) ~= "function" then
+    warn("[PLS DONATE] Could not load UI module:", UIModule)
+    return
+end
+if not hopOk or type(HopModule) ~= "table" or type(HopModule.new) ~= "function" then
+    warn("[PLS DONATE] Could not load hop module:", HopModule)
     return
 end
 
@@ -173,13 +194,7 @@ local function rejoinAfterUserBoothUpdate()
     queueScriptOnTeleport()
 
     task.delay(5, function()
-        if serverHopNow then
-            serverHopNow("booth-update", 24, 25, 1)
-        end
-
-        pcall(function()
-            LocalPlayer:Kick(localized("rejoinMessage"))
-        end)
+        if serverHopNow then serverHopNow("booth-update") end
     end)
 end
 
@@ -396,9 +411,9 @@ local function humanizeLabel(value)
 end
 
 local labelTextMap = {
-    rejoinMessage = "rejoining server, you updated booth text and your buttons were invisible.",
     webhookTitle = "@%s has gotten tipped %dR$ by %s, check your balance! 🎉",
-    serverHopTitle = "@%s has serverhopped",
+    serverHopTitle = "@%s serverhopped.",
+    donationJump = "1R$ = +1 Jump",
     tabBooth = "Booth",
     tabMain = "Main",
     tabChat = "Chat",
@@ -584,91 +599,10 @@ local modUsernames = {
 
 local hopCooldownSeconds = 0.35
 local lastHopTick = 0
-local serverHopIsActive = false
 local hopTimerResetTick = tick()
-local donatedSinceHopTimerReset = 0
 local lastDonationTick = 0
 local donationHopBlockSeconds = 1.2
-local farmSessionStats = SharedEnv.PLS_DONO_FARM_SESSION
-if type(farmSessionStats) ~= "table" or tonumber(farmSessionStats.playerUserId) ~= tonumber(LocalPlayer.UserId) then
-    farmSessionStats = {
-        playerUserId = tonumber(LocalPlayer.UserId) or 0,
-        startedAt = os.time(),
-        successfulHops = 0,
-        botEvaded = 0,
-        modServers = 0,
-        lastSummaryHopCount = 0,
-    }
-    SharedEnv.PLS_DONO_FARM_SESSION = farmSessionStats
-end
-
-farmSessionStats.playerUserId = tonumber(LocalPlayer.UserId) or 0
-farmSessionStats.startedAt = tonumber(farmSessionStats.startedAt) or os.time()
-farmSessionStats.successfulHops = math.max(0, tonumber(farmSessionStats.successfulHops) or 0)
-farmSessionStats.botEvaded = math.max(0, tonumber(farmSessionStats.botEvaded) or 0)
-farmSessionStats.modServers = math.max(0, tonumber(farmSessionStats.modServers) or 0)
-farmSessionStats.lastSummaryHopCount = math.max(0, tonumber(farmSessionStats.lastSummaryHopCount) or 0)
-
-local pendingFarmHopNotification
-
-local function shouldTrackFarmHop(reason)
-    local normalizedReason = tostring(reason or "")
-    return normalizedReason ~= "" and normalizedReason ~= "manual-button" and normalizedReason ~= "vc-server-hop-toggle"
-end
-
-local function markPendingFarmHop(reason, placeId, targetServerId)
-    SharedEnv.PLS_DONO_PENDING_HOP = {
-        reason = tostring(reason or ""),
-        placeId = tonumber(placeId) or 0,
-        targetServerId = tostring(targetServerId or ""),
-        fromJobId = tostring(game.JobId or ""),
-        queuedAt = os.time(),
-    }
-end
-
-local function finalizeSuccessfulPendingFarmHop()
-    local pending = SharedEnv.PLS_DONO_PENDING_HOP
-    if type(pending) ~= "table" then
-        return nil
-    end
-
-    SharedEnv.PLS_DONO_PENDING_HOP = nil
-
-    local pendingReason = tostring(pending.reason or "")
-    local targetServerId = tostring(pending.targetServerId or "")
-    local fromJobId = tostring(pending.fromJobId or "")
-    local queuedAt = tonumber(pending.queuedAt) or 0
-    local isFresh = queuedAt <= 0 or (os.time() - queuedAt) <= 900
-    local landedOnExpectedServer = targetServerId == "" or targetServerId == tostring(game.JobId or "")
-    local changedServers = fromJobId ~= "" and fromJobId ~= tostring(game.JobId or "")
-
-    if not isFresh or not landedOnExpectedServer or not changedServers then
-        return nil
-    end
-
-    local summaryHopCount
-    if shouldTrackFarmHop(pendingReason) then
-        farmSessionStats.successfulHops += 1
-        if pendingReason == "mod-detection" then
-            farmSessionStats.modServers += 1
-        end
-
-        if farmSessionStats.successfulHops > 0
-            and farmSessionStats.successfulHops % 100 == 0
-            and farmSessionStats.lastSummaryHopCount < farmSessionStats.successfulHops then
-            farmSessionStats.lastSummaryHopCount = farmSessionStats.successfulHops
-            summaryHopCount = farmSessionStats.successfulHops
-        end
-    end
-
-    return {
-        count = farmSessionStats.successfulHops,
-        reason = pendingReason,
-        summaryCount = summaryHopCount,
-    }
-end
-
-pendingFarmHopNotification = finalizeSuccessfulPendingFarmHop()
+local showHopStatus
 
 local function parseIdFromTemplate(tmpl)
     if not tmpl then
@@ -803,30 +737,6 @@ local function httpGetBody(url)
 
     return nil
 end
-
-local function formatFarmDuration(totalSeconds)
-    local seconds = math.max(0, math.floor(tonumber(totalSeconds) or 0))
-    local days = math.floor(seconds / 86400)
-    seconds -= days * 86400
-    local hours = math.floor(seconds / 3600)
-    seconds -= hours * 3600
-    local minutes = math.floor(seconds / 60)
-    seconds -= minutes * 60
-
-    local parts = {}
-    if days > 0 then
-        table.insert(parts, ("%dd"):format(days))
-    end
-    if hours > 0 or #parts > 0 then
-        table.insert(parts, ("%dh"):format(hours))
-    end
-    if minutes > 0 or #parts > 0 then
-        table.insert(parts, ("%dm"):format(minutes))
-    end
-    table.insert(parts, ("%ds"):format(seconds))
-    return table.concat(parts, " ")
-end
-
 
 getNearestPlayerInfo = function()
     local myCharacter = LocalPlayer.Character
@@ -997,73 +907,23 @@ local function sendDonationWebhook(amount, donorInfo)
     })
 end
 
-local function sendServerHopWebhook(hopInfo)
-    if not settings.notifyPerHopToggle or type(hopInfo) ~= "table" then
-        return
-    end
-
+local function reportServerHopArrival()
+    local ok, data = pcall(TeleportService.GetLocalPlayerTeleportData, TeleportService)
+    if not ok then return end
+    local arrival = HopModule.takeArrival(data, LocalPlayer.UserId, game.PlaceId, game.JobId, os.time())
+    if not arrival or SharedEnv.PLS_DONO_LAST_REPORTED_HOP == game.JobId then return end
+    SharedEnv.PLS_DONO_LAST_REPORTED_HOP = game.JobId
+    if not settings.notifyPerHopToggle then return end
     local url = tostring(settings.webhookBox or ""):match("%S+")
-    if not url or url == "" then
-        return
-    end
-
-    local hopCount = tonumber(hopInfo.count) or 0
-    local reason = tostring(hopInfo.reason or "")
-    local reasonText = reason ~= "" and (" | Reason: **%s**"):format(reason) or ""
-
+    if not url then return end
     postWebhookJson(url, {
-        username = "PLS DONATE",
-        embeds = {{
-            color = 0x3498DB,
-            title = localized("serverHopTitle", tostring(LocalPlayer.Name or "Unknown")),
-            description = string.format(
-                "Server hops this session: **%d**%s",
-                hopCount,
-                reasonText
-            ),
-            timestamp = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-        }},
+        content = localized("serverHopTitle", LocalPlayer.Name),
+        allowed_mentions = { parse = {} },
     })
-end
-
-local function buildPendingHopWebhookInfo(reason)
-    local hopCount = math.max(0, tonumber(farmSessionStats.successfulHops) or 0)
-    if reason and tostring(reason) ~= "" and tostring(reason) ~= "manual-button" and tostring(reason) ~= "vc-server-hop-toggle" then
-        hopCount = hopCount + 1
-    end
-    return {
-        count = hopCount,
-        reason = tostring(reason or ""),
-    }
-end
-
-local function trySendCompletedHopWebhook()
-    if not settings.notifyPerHopToggle then
-        return false
-    end
-
-    local hopReport = finalizeSuccessfulPendingFarmHop()
-    if type(hopReport) ~= "table" then
-        return false
-    end
-
-    local payload = {
-        count = tonumber(hopReport.count) or 0,
-        reason = tostring(hopReport.reason or ""),
-    }
-
-    sendServerHopWebhook(payload)
-    return true
 end
 
 local function resetHopTimer()
     hopTimerResetTick = tick()
-    donatedSinceHopTimerReset = 0
-end
-
-local function markDonationForHopTimer(delta)
-    hopTimerResetTick = tick()
-    donatedSinceHopTimerReset += math.max(0, tonumber(delta) or 0)
 end
 
 local function pickRandomMessage(list, fallback)
@@ -1079,7 +939,7 @@ local function getRaisedStatObject()
     if not leaderstats then
         return nil
     end
-    return leaderstats:FindFirstChild("Raised") or leaderstats:FindFirstChild("Donated") or leaderstats:WaitForChild("Raised", 8)
+    return leaderstats:FindFirstChild("Raised") or leaderstats:WaitForChild("Raised", 8)
 end
 
 local function formatBoothNumber(n)
@@ -1280,222 +1140,49 @@ local function choosePlaceId()
     return DEFAULT_PLS_DONATE_PLACE_ID
 end
 
-local function isFullServerTeleportFailure(message)
-    local text = tostring(message or "")
-    local lower = text:lower()
-    return lower:find("server is full", 1, true)
-        or lower:find("error code: 772", 1, true)
-        or lower:find("772", 1, true)
-        or lower:find("full server", 1, true)
-end
+local hop = HopModule.new({
+    status = function(message)
+        if showHopStatus then showHopStatus(message) end
+    end,
+    options = function()
+        return {
+            fromJob = game.JobId,
+            placeId = choosePlaceId(),
+            minimum = settings.minPlayerCount,
+            maximum = settings.maxPlayerCount,
+            premiumTarget = settings.plusHopToggle and settings.plusMemberTarget or 0,
+            localIsPremium = LocalPlayer.MembershipType == Enum.MembershipType.Premium,
+        }
+    end,
+    fetch = function(placeId, cursor)
+        local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100&excludeFullGames=true"):format(placeId)
+        if cursor then url ..= "&cursor=" .. HttpService:UrlEncode(cursor) end
+        local body = httpGetBody(url)
+        if body then return HttpService:JSONDecode(body) end
+    end,
+    join = function(job, serverId)
+        queueScriptOnTeleport()
+        TeleportService:TeleportToPlaceInstance(job.placeId, serverId, LocalPlayer, "", {
+            plsDonoHop = {
+                fromJob = job.fromJob,
+                serverId = serverId,
+                placeId = job.placeId,
+                userId = LocalPlayer.UserId,
+                sentAt = os.time(),
+            },
+        })
+    end,
+})
+serverHopNow = hop.start
 
-local function shouldRetryTeleportFailure(result, errorMessage)
-    if result == Enum.TeleportResult.Failure then
-        return true
-    end
-    return isFullServerTeleportFailure(errorMessage)
-end
-
-local teleportFailureConnection = nil
-if not teleportFailureConnection then
-    teleportFailureConnection = TeleportService.TeleportInitFailed:Connect(function(player, result, errorMessage)
-        if player ~= LocalPlayer then
-            return
-        end
-
-        if shouldRetryTeleportFailure(result, errorMessage) then
-            serverHopIsActive = false
-            task.delay(0.25, function()
-                if serverHopNow then
-                    serverHopNow("full-server-retry")
-                end
-            end)
-        end
-    end)
-end
-
-local function getServerPremiumPlayerCount(server)
-    if type(server) ~= "table" then
-        return 0
-    end
-
-    local candidates = {
-        server.premiumPlayers,
-        server.premium,
-        server.plusPlayers,
-        server.plusMembers,
-        server.premiumMembers,
-        server.memberCount,
-    }
-
-    for _, value in ipairs(candidates) do
-        local count = tonumber(value)
-        if count then
-            return math.max(0, count)
-        end
-    end
-
-    return 0
-end
-
-serverHopNow = function(reason, minPlayersOverride, maxPlayersOverride, retryAttempt)
-    if serverHopIsActive then
-        return true
-    end
-
-    serverHopIsActive = true
-    task.spawn(function()
-        local placeId = choosePlaceId()
-        local minPlayers = tonumber(minPlayersOverride) or tonumber(settings.minPlayerCount) or 13
-        local maxPlayers = tonumber(maxPlayersOverride) or tonumber(settings.maxPlayerCount) or 24
-        local preferredPlusMembers = settings.plusHopToggle and math.max(0, tonumber(settings.plusMemberTarget) or 3) or 0
-        local preferPlus = settings.plusHopToggle and preferredPlusMembers > 0
-        local retryTimer = (reason == "manual-button" or reason == "auto-timer" or reason == "full-server-retry") and 0.75 or 1.25
-        local attempt = tonumber(retryAttempt) or 0
-        local rangeDeadline = tick() + 10
-
-        while true do
-            attempt += 1
-            local req = performHttpRequest({
-                Url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Desc&limit=100&excludeFullGames=true"):format(placeId),
-                Method = "GET"
-            })
-
-            local body = nil
-            if req and type(req.Body) == "string" and req.Body ~= "" then
-                local ok, decoded = pcall(function()
-                    return HttpService:JSONDecode(req.Body)
-                end)
-                if ok and decoded and type(decoded.data) == "table" then
-                    body = decoded
-                end
-            end
-
-            local servers = {}
-            local fallbackServers = {}
-            if body and body.data then
-                for _, server in pairs(body.data) do
-                    local playing = tonumber(server.playing or 0) or 0
-                    local maxServerPlayers = tonumber(server.maxPlayers or 0) or 0
-                    local premiumPlayers = getServerPremiumPlayerCount(server)
-                    local id = tostring(server.id or "")
-                    local localIsPremium = LocalPlayer and LocalPlayer.MembershipType == Enum.MembershipType.Premium
-                    local effectivePremiumCount = premiumPlayers
-                    if localIsPremium then
-                        effectivePremiumCount = math.max(0, premiumPlayers - 1)
-                    end
-                    local isAvailable = id ~= tostring(game.JobId or "") and maxServerPlayers > 0 and playing < maxServerPlayers
-                    if isAvailable then
-                        table.insert(fallbackServers, server)
-                    end
-
-                    local matchesPlayerRange = isAvailable and playing >= minPlayers and playing <= maxPlayers
-                    if matchesPlayerRange then
-                        if not preferPlus or effectivePremiumCount >= preferredPlusMembers then
-                            table.insert(servers, server)
-                        end
-                    end
-                end
-            end
-
-            if preferPlus and #servers == 0 then
-                preferPlus = false
-                servers = {}
-            end
-
-            if #servers > 0 then
-                local selectedServer = servers[math.random(1, #servers)]
-                local selectedServerId = tostring(selectedServer.id or "")
-                local serverFullFailure = false
-                local failureConnection = TeleportService.TeleportInitFailed:Connect(function(player, result, errorMessage)
-                    if player ~= LocalPlayer then
-                        return
-                    end
-                    if tostring(selectedServerId) == tostring(selectedServer.id or "") and shouldRetryTeleportFailure(result, errorMessage) then
-                        serverFullFailure = true
-                    end
-                end)
-
-                queueScriptOnTeleport()
-                pcall(function()
-                    TeleportService:TeleportToPlaceInstance(placeId, selectedServer.id, LocalPlayer)
-                end)
-
-                task.wait(1.2)
-                if failureConnection then
-                    failureConnection:Disconnect()
-                end
-
-                if serverFullFailure then
-                    serverHopIsActive = false
-                    task.wait(retryTimer)
-                    continue
-                end
-
-                markPendingFarmHop(reason, placeId, selectedServer.id)
-                if reason == "manual-button" and settings.notifyPerHopToggle then
-                    sendServerHopWebhook(buildPendingHopWebhookInfo(reason))
-                end
-                serverHopIsActive = false
-                return
-            end
-
-            local fallbackServer = nil
-            if #fallbackServers > 0 and tick() >= rangeDeadline then
-                table.sort(fallbackServers, function(a, b)
-                    local ap = tonumber(a.playing or 0) or 0
-                    local bp = tonumber(b.playing or 0) or 0
-                    return ap > bp
-                end)
-                fallbackServer = fallbackServers[1]
-            end
-
-            if fallbackServer then
-                local selectedServerId = tostring(fallbackServer.id or "")
-                local serverFullFailure = false
-                local failureConnection = TeleportService.TeleportInitFailed:Connect(function(player, result, errorMessage)
-                    if player ~= LocalPlayer then
-                        return
-                    end
-                    if tostring(selectedServerId) == tostring(fallbackServer.id or "") and shouldRetryTeleportFailure(result, errorMessage) then
-                        serverFullFailure = true
-                    end
-                end)
-
-                queueScriptOnTeleport()
-                pcall(function()
-                    TeleportService:TeleportToPlaceInstance(placeId, fallbackServer.id, LocalPlayer)
-                end)
-
-                task.wait(1.2)
-                if failureConnection then
-                    failureConnection:Disconnect()
-                end
-
-                if serverFullFailure then
-                    serverHopIsActive = false
-                    task.wait(retryTimer)
-                    continue
-                end
-
-                markPendingFarmHop(reason, placeId, fallbackServer.id)
-                if reason == "manual-button" and settings.notifyPerHopToggle then
-                    sendServerHopWebhook(buildPendingHopWebhookInfo(reason))
-                end
-                serverHopIsActive = false
-                return
-            end
-
-            task.wait(retryTimer)
-        end
-    end)
-
-    return true
-end
+local teleportFailureConnection = TeleportService.TeleportInitFailed:Connect(function(player, _, _, placeId, options)
+    if player ~= LocalPlayer then return end
+    hop.onFailure(placeId, options and options.ServerInstanceId)
+end)
 
 requestServerHop = function(reason)
     local now = tick()
-    local activeCooldown = (reason == "manual-button" or reason == "auto-timer" or reason == "full-server-retry") and 0.2 or hopCooldownSeconds
+    local activeCooldown = (reason == "manual-button" or reason == "auto-timer") and 0.2 or hopCooldownSeconds
     if now - lastHopTick < activeCooldown then
         return false
     end
@@ -1759,488 +1446,72 @@ gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 gui.DisplayOrder = 50
 gui.Parent = GuiParent
 
-local THEME = {
-    topBar = Color3.fromRGB(46, 173, 83),
-    topBarText = Color3.fromRGB(255, 247, 235),
-    panel = Color3.fromRGB(28, 29, 33),
-    tabIdle = Color3.fromRGB(52, 55, 60),
-    tabActive = Color3.fromRGB(70, 74, 81),
-    section = Color3.fromRGB(31, 33, 37),
-    control = Color3.fromRGB(41, 44, 50),
-    controlText = Color3.fromRGB(236, 236, 239),
-    subtleText = Color3.fromRGB(180, 181, 187),
-    accent = Color3.fromRGB(84, 191, 108),
-    stroke = Color3.fromRGB(76, 80, 86),
-}
+local shell = UIModule.create(gui)
+showHopStatus = shell.showHopStatus
+gui.Destroying:Connect(function()
+    teleportFailureConnection:Disconnect()
+    hop.stop()
+end)
 
-local UI_FONT = Enum.Font.Gotham
-local UI_FONT_BOLD = Enum.Font.GothamBlack
-
-local SHELL_CORNER_RADIUS = 10
-local CONTROL_CORNER_RADIUS = 6
-local GLOW_COLOR = Color3.fromRGB(210, 210, 210)
-local SUBTLE_GLOW_COLOR = Color3.fromRGB(150, 150, 150)
-local GLOW_TRANSPARENCY = 0.84
-local SUBTLE_GLOW_TRANSPARENCY = 0.9
-
-local function createCorner(target, radius)
-    local corner = Instance.new("UICorner")
-    corner.CornerRadius = UDim.new(0, radius or CONTROL_CORNER_RADIUS)
-    corner.Parent = target
-    return corner
-end
-
-local function applyTextGlow(target, color, transparency)
-    target.TextStrokeColor3 = color or GLOW_COLOR
-    target.TextStrokeTransparency = transparency or GLOW_TRANSPARENCY
-end
-
-local function styleTextButton(btn, backgroundColor, textColor, textSize, font)
-    btn.BackgroundColor3 = backgroundColor or THEME.control
-    btn.TextColor3 = textColor or THEME.controlText
-    btn.Font = font or UI_FONT_BOLD
-    btn.TextSize = textSize or 11
-    btn.BorderSizePixel = 0
-    btn.AutoButtonColor = false
-    btn.BackgroundTransparency = 0
+local UI_FONT = UIModule.font
+local THEME = UIModule.colors
+local function createCorner(object, radius)
+    return UIModule.rounded(object, radius or 9)
 end
 
 local function styleTextBox(box, alignment, multiline)
-    box.BackgroundColor3 = THEME.control
-    box.TextColor3 = THEME.controlText
-    box.PlaceholderColor3 = THEME.subtleText
+    box.BackgroundColor3 = THEME.input
+    box.TextColor3 = THEME.text
+    box.PlaceholderColor3 = THEME.muted
     box.Font = UI_FONT
-    box.TextSize = 13
+    box.TextSize = 16
     box.ClearTextOnFocus = false
     box.TextXAlignment = alignment or Enum.TextXAlignment.Center
     box.TextYAlignment = multiline and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center
     box.MultiLine = multiline == true
     box.TextWrapped = multiline == true
+    box.BorderSizePixel = 0
 end
 
-local function createStyledButton(parent, text, size, position, backgroundColor, textColor, textSize, font)
-    local btn = Instance.new("TextButton")
-    btn.Size = size or UDim2.new(0, 104, 0, 23)
-    btn.Position = position or UDim2.new(0, 0, 0, 0)
-    btn.Text = tostring(text or "")
-    styleTextButton(btn, backgroundColor, textColor, textSize, font)
-    btn.Parent = parent
-
-    local stroke = Instance.new("UIStroke")
-    stroke.Thickness = 1
-    stroke.Color = THEME.stroke
-    stroke.Parent = btn
-
-    createCorner(btn, CONTROL_CORNER_RADIUS)
-    applyTextGlow(btn, GLOW_COLOR, 0.9)
-    return btn
+local function createStyledButton(parent, text, size, position)
+    local button = Instance.new("TextButton")
+    button.Text = text or ""
+    button.TextSize = 15
+    button.Size = size
+    if position then button.Position = position end
+    UIModule.styleButton(button)
+    button.Parent = parent
+    return button
 end
 
-local main = Instance.new("Frame")
-main.Name = "Main"
-main.Size = UDim2.new(0, 380, 0, 360)
-main.Position = UDim2.fromOffset(0, 0)
-main.BackgroundColor3 = Color3.fromRGB(164, 93, 39)
-main.BorderSizePixel = 0
-main.Parent = gui
-main.Visible = false
-
-local TOP_BAR_HEIGHT = 34
-local expandedWidth = 380
-local expandedHeight = 360
-
-local function getViewportSize()
-    local camera = workspace.CurrentCamera
-    if camera then
-        return camera.ViewportSize
+local function controlCard(parent, height, title)
+    local card = Instance.new("Frame")
+    card.Name = "SettingsRow"
+    card.BackgroundColor3 = THEME.background
+    card.BorderSizePixel = 0
+    card.Size = UDim2.new(1, 0, 0, height)
+    card.LayoutOrder = #parent:GetChildren()
+    createCorner(card)
+    card.Parent = parent
+    local label
+    if title then
+        label = Instance.new("TextLabel")
+        label.BackgroundTransparency = 1
+        label.Position = UDim2.fromOffset(12, 8)
+        label.Size = UDim2.new(1, -24, 0, 24)
+        label.Font = UI_FONT
+        label.TextSize = 16
+        label.TextXAlignment = Enum.TextXAlignment.Left
+        label.TextColor3 = THEME.text
+        label.Text = title
+        label.Parent = card
     end
-    return Vector2.new(1920, 1080)
+    return card, label
 end
 
-local function getBottomRightPosition(sizeY)
-    local viewport = getViewportSize()
-    local width = expandedWidth
-    local height = tonumber(sizeY) or expandedHeight
-    local x = math.max(12, viewport.X - width - 18)
-    local y = math.max(12, viewport.Y - height - 18)
-    return UDim2.fromOffset(x, y)
-end
-
-local function applyResponsiveSize(centerOnApply)
-    local viewport = getViewportSize()
-    expandedWidth = math.clamp(math.floor(viewport.X - 72), 340, 400)
-    expandedHeight = math.clamp(math.floor(viewport.Y - 40), 360, 412)
-
-    if not UserInputService.TouchEnabled then
-        expandedWidth = math.max(expandedWidth, 380)
-        expandedHeight = math.max(expandedHeight, 360)
-    end
-
-    main.Size = UDim2.new(0, expandedWidth, 0, expandedHeight)
-
-    if centerOnApply then
-        local centeredX = math.floor((viewport.X - expandedWidth) * 0.5)
-        local centeredY = math.floor((viewport.Y - expandedHeight) * 0.5)
-        main.Position = UDim2.fromOffset(math.max(0, centeredX), math.max(0, centeredY))
-    else
-        main.Position = getBottomRightPosition(expandedHeight)
-    end
-end
-
-applyResponsiveSize(false)
-
-do
-    createCorner(main, SHELL_CORNER_RADIUS)
-
-    local stroke = Instance.new("UIStroke")
-    stroke.Color = Color3.fromRGB(120, 210, 145)
-    stroke.Thickness = 0
-    stroke.Parent = main
-
-    main.BackgroundColor3 = Color3.fromRGB(67, 180, 96)
-end
-
-local topBar = Instance.new("Frame")
-topBar.Name = "TopBar"
-topBar.Size = UDim2.new(1, 0, 0, TOP_BAR_HEIGHT)
-topBar.BackgroundColor3 = THEME.topBar
-topBar.BorderSizePixel = 0
-topBar.Parent = main
-
-do
-    createCorner(topBar, SHELL_CORNER_RADIUS)
-    topBar.BackgroundColor3 = Color3.fromRGB(38, 160, 73)
-end
-
-do
-    local title = Instance.new("TextLabel")
-    title.Name = "Title"
-    title.BackgroundTransparency = 1
-    title.Size = UDim2.new(1, -48, 0, 15)
-    title.Position = UDim2.new(0, 32, 0, 2)
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.TextColor3 = THEME.topBarText
-    title.Font = UI_FONT_BOLD
-    title.TextSize = 15
-    title.Text = "PLS DONATE 🥳 | brought back"
-    title.Parent = topBar
-    applyTextGlow(title, GLOW_COLOR, 0.78)
-
-    local subtitle = Instance.new("TextLabel")
-    subtitle.Name = "Subtitle"
-    subtitle.BackgroundTransparency = 1
-    subtitle.Size = UDim2.new(1, -48, 0, 11)
-    subtitle.Position = UDim2.new(0, 32, 0, 18)
-    subtitle.TextXAlignment = Enum.TextXAlignment.Left
-    subtitle.TextColor3 = Color3.fromRGB(255, 255, 255)
-    subtitle.Font = UI_FONT
-    subtitle.TextSize = 11
-    subtitle.Text = "new features, anyone?"
-    subtitle.Parent = topBar
-    applyTextGlow(subtitle, Color3.fromRGB(255, 255, 255), 0.7)
-end
-
-local minimizeBtn = Instance.new("TextButton")
-minimizeBtn.Name = "Minimize"
-minimizeBtn.Size = UDim2.new(0, 18, 0, 18)
-minimizeBtn.Position = UDim2.new(0, 8, 0.5, -9)
-minimizeBtn.BackgroundTransparency = 1
-minimizeBtn.BorderSizePixel = 0
-minimizeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-minimizeBtn.Font = UI_FONT_BOLD
-minimizeBtn.TextSize = 15
-minimizeBtn.Text = "▼"
-minimizeBtn.AutoButtonColor = false
-minimizeBtn.Parent = topBar
-applyTextGlow(minimizeBtn, GLOW_COLOR, 0.78)
-
-do
-    local miniStroke = Instance.new("UIStroke")
-    miniStroke.Thickness = 0
-    miniStroke.Color = Color3.fromRGB(170, 176, 183)
-    miniStroke.Parent = minimizeBtn
-end
-
-local body = Instance.new("Frame")
-body.Name = "Body"
-body.Size = UDim2.new(1, 0, 1, -TOP_BAR_HEIGHT)
-body.Position = UDim2.new(0, 0, 0, TOP_BAR_HEIGHT)
-body.BackgroundTransparency = 1
-body.Parent = main
-
-local tabHolder = Instance.new("ScrollingFrame")
-tabHolder.Name = "Tabs"
-tabHolder.Size = UDim2.new(1, -12, 0, 34)
-tabHolder.Position = UDim2.new(0, 6, 0, 5)
-tabHolder.BackgroundColor3 = THEME.section
-tabHolder.BorderSizePixel = 0
-tabHolder.ScrollBarThickness = 2
-tabHolder.ScrollBarImageColor3 = THEME.stroke
-tabHolder.ScrollBarImageTransparency = 0.15
-tabHolder.AutomaticCanvasSize = Enum.AutomaticSize.X
-tabHolder.CanvasSize = UDim2.new(0, 0, 0, 0)
-tabHolder.ScrollingDirection = Enum.ScrollingDirection.X
-tabHolder.Parent = body
-
-do
-    createCorner(tabHolder, CONTROL_CORNER_RADIUS)
-
-    local tabStroke = Instance.new("UIStroke")
-    tabStroke.Thickness = 1
-    tabStroke.Color = THEME.stroke
-    tabStroke.Parent = tabHolder
-end
-
-do
-    local tabLayout = Instance.new("UIListLayout")
-    tabLayout.FillDirection = Enum.FillDirection.Horizontal
-    tabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Left
-    tabLayout.VerticalAlignment = Enum.VerticalAlignment.Center
-    tabLayout.Padding = UDim.new(0, 3)
-    tabLayout.Parent = tabHolder
-
-    local tabPad = Instance.new("UIPadding")
-    tabPad.PaddingTop = UDim.new(0, 4)
-    tabPad.PaddingBottom = UDim.new(0, 4)
-    tabPad.PaddingLeft = UDim.new(0, 6)
-    tabPad.PaddingRight = UDim.new(0, 6)
-    tabPad.Parent = tabHolder
-end
-
-local pages = Instance.new("Frame")
-pages.Name = "Pages"
-pages.Size = UDim2.new(1, -12, 1, -43)
-pages.Position = UDim2.new(0, 6, 0, 40)
-pages.BackgroundTransparency = 1
-pages.Parent = body
-
-local function makeDraggable(frame, handle)
-    local DRAG_SMOOTH_TIME = 0.06
-    local dragging = false
-    local dragStart
-    local startPos
-    local dragTween
-
-    local function update(input)
-        local delta = input.Position - dragStart
-        local nextPosition = UDim2.new(
-            startPos.X.Scale,
-            startPos.X.Offset + delta.X,
-            startPos.Y.Scale,
-            startPos.Y.Offset + delta.Y
-        )
-
-        if dragTween then
-            dragTween:Cancel()
-        end
-
-        dragTween = TweenService:Create(
-            frame,
-            TweenInfo.new(DRAG_SMOOTH_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-            {Position = nextPosition}
-        )
-        dragTween:Play()
-    end
-
-    handle.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            dragStart = input.Position
-            startPos = frame.Position
-
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                    if dragTween then
-                        dragTween:Cancel()
-                        dragTween = nil
-                    end
-                end
-            end)
-        end
-    end)
-
-    UserInputService.InputChanged:Connect(function(input)
-        if not dragging then
-            return
-        end
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-            update(input)
-        end
-    end)
-end
-
-makeDraggable(main, topBar)
-
-local minimized = false
-local minimizeTween
-local function setMinimized(state)
-    local MINIMIZE_TWEEN_TIME = 0.2
-    if state == minimized and not minimizeTween then
-        return
-    end
-
-    if minimizeTween then
-        minimizeTween:Cancel()
-        minimizeTween = nil
-    end
-
-    if not state then
-        body.Visible = true
-    end
-
-    local targetSize = state and UDim2.new(0, expandedWidth, 0, TOP_BAR_HEIGHT) or UDim2.new(0, expandedWidth, 0, expandedHeight)
-    minimizeBtn.Text = state and "▲" or "▼"
-    minimizeBtn.BackgroundTransparency = 1
-    minimizeBtn.BorderSizePixel = 0
-
-    minimizeTween = TweenService:Create(
-        main,
-        TweenInfo.new(MINIMIZE_TWEEN_TIME, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
-        {Size = targetSize}
-    )
-    local tweenRef = minimizeTween
-
-    minimized = state
-    minimizeTween:Play()
-    minimizeTween.Completed:Connect(function()
-        if minimizeTween ~= tweenRef then
-            return
-        end
-        minimizeTween = nil
-        body.Visible = not minimized
-    end)
-end
-
-minimizeBtn.Activated:Connect(function()
-    setMinimized(not minimized)
-end)
-
-local tabButtons = {}
-local tabPages = {}
-local activeTab
+local createTab = shell.createTab
 local settingHandlers
 local animSpeedSliderUpdate
-
-local function setTabVisualState(btn, active)
-    if not btn then
-        return
-    end
-
-    btn.BackgroundColor3 = active and Color3.fromRGB(72, 75, 81) or THEME.tabIdle
-    btn.TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(214, 214, 218)
-    btn.Font = UI_FONT_BOLD
-    btn.TextTransparency = active and 0 or 0.04
-    btn.Position = UDim2.new(btn.Position.X.Scale, btn.Position.X.Offset, btn.Position.Y.Scale, active and 3 or 0)
-    btn.Size = UDim2.new(0, 96, 0, active and 25 or 30)
-
-    local pressedInset = btn:FindFirstChild("PressedInset")
-    if pressedInset then
-        pressedInset.BackgroundTransparency = active and 0.7 or 1
-    end
-
-    local activeBar = btn:FindFirstChild("ActiveBar")
-    if activeBar then
-        activeBar.Visible = false
-    end
-end
-
-local function activateTab(name)
-    for tabName, page in pairs(tabPages) do
-        local btn = tabButtons[tabName]
-        local isActive = tabName == name
-        page.Visible = isActive
-        setTabVisualState(btn, isActive)
-    end
-    activeTab = name
-end
-
-local function createTab(name, buttonText)
-    local btn = Instance.new("TextButton")
-    btn.Name = name .. "Btn"
-    btn.AutomaticSize = Enum.AutomaticSize.None
-    btn.Size = UDim2.new(0, 96, 0, 30)
-    btn.BackgroundColor3 = THEME.tabIdle
-    btn.TextColor3 = Color3.fromRGB(214, 214, 218)
-    btn.Font = UI_FONT_BOLD
-    btn.TextSize = 13
-    btn.Text = tostring(buttonText or name)
-    btn.AutoButtonColor = false
-    btn.Parent = tabHolder
-    applyTextGlow(btn, GLOW_COLOR, 0.88)
-
-    createCorner(btn, 4)
-
-    local btnStroke = Instance.new("UIStroke")
-    btnStroke.Thickness = 1
-    btnStroke.Color = Color3.fromRGB(94, 98, 104)
-    btnStroke.Parent = btn
-
-    local activeBar = Instance.new("Frame")
-    activeBar.Name = "ActiveBar"
-    activeBar.Size = UDim2.new(1, -16, 0, 0)
-    activeBar.Position = UDim2.new(0, 8, 0, 0)
-    activeBar.BackgroundColor3 = Color3.fromRGB(255, 175, 92)
-    activeBar.BorderSizePixel = 0
-    activeBar.Visible = false
-    activeBar.Parent = btn
-
-    local pressedInset = Instance.new("Frame")
-    pressedInset.Name = "PressedInset"
-    pressedInset.Size = UDim2.new(1, 0, 1, 0)
-    pressedInset.Position = UDim2.new(0, 0, 0, 0)
-    pressedInset.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-    pressedInset.BackgroundTransparency = 1
-    pressedInset.BorderSizePixel = 0
-    pressedInset.ZIndex = 0
-    pressedInset.Parent = btn
-
-    btn.MouseEnter:Connect(function()
-        if activeTab ~= name then
-            btn.BackgroundColor3 = Color3.fromRGB(84, 84, 90)
-        end
-    end)
-
-    btn.MouseLeave:Connect(function()
-        if activeTab ~= name then
-            btn.BackgroundColor3 = THEME.tabIdle
-        end
-    end)
-
-    local page = Instance.new("ScrollingFrame")
-    page.Name = name .. "Page"
-    page.Visible = false
-    page.Size = UDim2.new(1, 0, 1, 0)
-    page.BackgroundColor3 = THEME.panel
-    page.BorderSizePixel = 0
-    page.ScrollBarThickness = 5
-    page.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    page.CanvasSize = UDim2.new(0, 0, 0, 0)
-    page.Parent = pages
-
-    createCorner(page, CONTROL_CORNER_RADIUS)
-
-    local content = Instance.new("Frame")
-    content.Name = "Content"
-    content.BackgroundTransparency = 1
-    content.Size = UDim2.new(1, -12, 0, 0)
-    content.Position = UDim2.new(0, 6, 0, 6)
-    content.AutomaticSize = Enum.AutomaticSize.Y
-    content.Parent = page
-
-    local contentLayout = Instance.new("UIListLayout")
-    contentLayout.Padding = UDim.new(0, 8)
-    contentLayout.Parent = content
-
-    tabButtons[name] = btn
-    tabPages[name] = page
-
-    btn.MouseButton1Click:Connect(function()
-        activateTab(name)
-    end)
-
-    return content
-end
 
 local antiSitConnection
 
@@ -2268,96 +1539,22 @@ end
 
 setAntiSitEnabled(true)
 
-local function createSection(parent, titleText)
-    local section = Instance.new("Frame")
-    section.BackgroundColor3 = THEME.section
-    section.BorderSizePixel = 0
-    section.Size = UDim2.new(1, 0, 0, 0)
-    section.AutomaticSize = Enum.AutomaticSize.Y
-    section.Parent = parent
-
-    createCorner(section, CONTROL_CORNER_RADIUS)
-
-    local titleLabel = Instance.new("TextLabel")
-    titleLabel.BackgroundTransparency = 1
-    titleLabel.Size = UDim2.new(1, -12, 0, 24)
-    titleLabel.Position = UDim2.new(0, 8, 0, 6)
-    titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-    titleLabel.Font = UI_FONT_BOLD
-    titleLabel.TextSize = 13
-    titleLabel.TextColor3 = THEME.subtleText
-    titleLabel.Text = titleText
-    titleLabel.Parent = section
-    applyTextGlow(titleLabel, SUBTLE_GLOW_COLOR, SUBTLE_GLOW_TRANSPARENCY)
-
-    local holder = Instance.new("Frame")
-    holder.BackgroundTransparency = 1
-    holder.Position = UDim2.new(0, 8, 0, 34)
-    holder.Size = UDim2.new(1, -16, 0, 0)
-    holder.AutomaticSize = Enum.AutomaticSize.Y
-    holder.Parent = section
-
-    local holderLayout = Instance.new("UIListLayout")
-    holderLayout.Padding = UDim.new(0, 6)
-    holderLayout.Parent = holder
-
-    return holder
-end
-
-
 local function createToggle(parent, text, key)
-    local row = Instance.new("Frame")
-    row.BackgroundTransparency = 1
-    row.Size = UDim2.new(1, 0, 0, 24)
-    row.Parent = parent
-
-    local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0, 18, 0, 18)
-    btn.Position = UDim2.new(0, 2, 0.5, -9)
-    btn.Font = UI_FONT_BOLD
-    btn.TextSize = 12
-    btn.Parent = row
-
-    createCorner(btn, CONTROL_CORNER_RADIUS)
-
-    local btnStroke = Instance.new("UIStroke")
-    btnStroke.Thickness = 1
-    btnStroke.Color = THEME.stroke
-    btnStroke.Parent = btn
-
-    local label = Instance.new("TextLabel")
-    label.BackgroundTransparency = 1
-    label.Size = UDim2.new(1, -26, 1, 0)
-    label.Position = UDim2.new(0, 26, 0, 0)
-    label.TextXAlignment = Enum.TextXAlignment.Left
-    label.Font = UI_FONT
-    label.TextSize = 13
-    label.TextColor3 = THEME.controlText
-    label.Text = text
-    label.Parent = row
-    applyTextGlow(label, GLOW_COLOR, 0.88)
-
-    local function applyState()
-        local enabled = settings[key] == true
-        btn.Text = enabled and "✓" or ""
-        btn.BackgroundColor3 = enabled and Color3.fromRGB(92, 96, 102) or THEME.control
-        btn.TextColor3 = enabled and Color3.fromRGB(255, 255, 255) or THEME.controlText
-    end
-
-    applyState()
-
-    btn.MouseButton1Click:Connect(function()
-        settings[key] = not settings[key]
-        applyState()
+    local card, label = controlCard(parent, 54, text)
+    label.Position = UDim2.fromOffset(12, 15)
+    label.Size = UDim2.new(1, -112, 0, 24)
+    local button = Instance.new("TextButton")
+    button.AnchorPoint = Vector2.new(1, 0.5)
+    button.Position = UDim2.new(1, -12, 0.5, 0)
+    button.Text = settings[key] == true and "ON" or "OFF"
+    UIModule.styleSwitch(button)
+    button.Parent = card
+    button.Activated:Connect(function()
+        settings[key] = settings[key] ~= true
+        button.Text = settings[key] and "ON" or "OFF"
         saveSettings()
-        if settingHandlers[key] then
-            pcall(settingHandlers[key], settings[key])
-        end
+        if settingHandlers[key] then pcall(settingHandlers[key], settings[key]) end
     end)
-end
-
-local function escapePattern(str)
-    return (str:gsub("([%(%)%.%%%+%-%*%?%[%]%^%$])", "%%%1"))
 end
 
 local featuresOk, features = pcall(function()
@@ -2378,6 +1575,8 @@ end
 
 local requiredFeatureMethods = {
     "applySpinDonation",
+    "queueDonationJumps",
+    "clearDonationJumps",
     "addDonationAnimSpeed",
     "applyCurrentAnimSpeed",
     "applySpinState",
@@ -2519,6 +1718,9 @@ settingHandlers = {
         settings.boothMovementMode = mode
         saveSettings()
     end,
+    jumpOnDonation = function(enabled)
+        if not enabled then features.clearDonationJumps() end
+    end,
     spinSet = function()
         if not settings.spinSet then
             features.resetSpinAccumulator()
@@ -2527,7 +1729,6 @@ settingHandlers = {
     end,
     serverHopDelay = function(value)
         hopTimerResetTick = tick()
-        donatedSinceHopTimerReset = 0
     end,
     minPlayerCount = function(value)
         local minVal = math.max(1, tonumber(value) or 23)
@@ -2561,7 +1762,6 @@ settingHandlers = {
 }
 
 local handledClaimSlot
-local revealedAfterClaim = false
 local function onBoothClaimDetected(slot)
     if not slot then
         return
@@ -2589,53 +1789,33 @@ local dropdownCloseFns = {}
 local activeDropdown
 
 local function createTextBox(parent, text, key, numeric)
-    local row = Instance.new("Frame")
-    row.BackgroundTransparency = 1
-    row.Size = UDim2.new(1, 0, 0, 30)
-    row.Parent = parent
-
+    local card, label = controlCard(parent, numeric and 56 or 84, text)
+    label.Size = UDim2.new(1, numeric and -130 or -24, 0, 24)
+    if numeric then label.Position = UDim2.fromOffset(12, 16) end
     local box = Instance.new("TextBox")
-    box.Size = UDim2.new(1, 0, 0, 24)
-    box.Position = UDim2.new(0, 0, 0.5, -12)
-    styleTextBox(box, Enum.TextXAlignment.Center, false)
-    local prefix = text .. ": "
-    box.Text = prefix .. tostring(settings[key])
-    box.Parent = row
-    applyTextGlow(box, GLOW_COLOR, 0.88)
-
-    createCorner(box, CONTROL_CORNER_RADIUS)
-
-    local boxStroke = Instance.new("UIStroke")
-    boxStroke.Thickness = 1
-    boxStroke.Color = THEME.stroke
-    boxStroke.Parent = box
-
-    box.FocusLost:Connect(function(enterPressed)
-        local prefPattern = "^" .. escapePattern(prefix)
-        if not enterPressed then
-            box.Text = prefix .. tostring(settings[key])
-            return
+    box.AnchorPoint = numeric and Vector2.new(1, 0.5) or Vector2.new(0, 0)
+    box.Position = numeric and UDim2.new(1, -12, 0.5, 0) or UDim2.fromOffset(12, 37)
+    box.Size = numeric and UDim2.fromOffset(96, 34) or UDim2.new(1, -24, 0, 34)
+    styleTextBox(box, numeric and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left, false)
+    box.Text = tostring(settings[key] or "")
+    if not numeric then
+        box.PlaceholderText = "Paste your Discord webhook URL"
+        local pad = Instance.new("UIPadding")
+        pad.PaddingLeft = UDim.new(0, 8)
+        pad.PaddingRight = UDim.new(0, 8)
+        pad.Parent = box
+    end
+    createCorner(box)
+    box.Parent = card
+    box.FocusLost:Connect(function()
+        local value = trimText(box.Text)
+        if numeric then value = tonumber(value) end
+        if value ~= nil then
+            settings[key] = value
+            saveSettings()
+            if settingHandlers[key] then pcall(settingHandlers[key], value) end
         end
-
-        local rawValue = box.Text:gsub(prefPattern, "")
-        rawValue = rawValue:gsub("^%s+", ""):gsub("%s+$", "")
-
-        if numeric then
-            local n = tonumber(rawValue)
-            if n == nil then
-                box.Text = prefix .. tostring(settings[key])
-                return
-            end
-            settings[key] = n
-        else
-            settings[key] = rawValue
-        end
-
-        saveSettings()
-        if settingHandlers[key] then
-            pcall(settingHandlers[key], settings[key])
-        end
-        box.Text = prefix .. tostring(settings[key])
+        box.Text = tostring(settings[key] or "")
     end)
 end
 
@@ -2653,18 +1833,17 @@ local function createPlainTextBox(parent, placeholder, key, height, multiline)
     box.PlaceholderText = placeholder
     box.Text = tostring(settings[key] or "")
     box.Parent = row
-    applyTextGlow(box, GLOW_COLOR, 0.88)
 
     local boxPadding = Instance.new("UIPadding")
     boxPadding.PaddingLeft = UDim.new(0, 8)
     boxPadding.PaddingRight = UDim.new(0, 8)
     boxPadding.Parent = box
 
-    createCorner(box, CONTROL_CORNER_RADIUS)
+    createCorner(box, 9)
 
     local boxStroke = Instance.new("UIStroke")
     boxStroke.Thickness = 1
-    boxStroke.Color = THEME.stroke
+    boxStroke.Color = THEME.edge
     boxStroke.Parent = box
 
     local liveUpdateRevision = 0
@@ -2706,98 +1885,60 @@ local function createPlainTextBox(parent, placeholder, key, height, multiline)
 end
 
 local function createDropdown(parent, text, key, options)
-    local row = Instance.new("Frame")
-    row.BackgroundTransparency = 1
-    row.Size = UDim2.new(1, 0, 0, 30)
-    row.Parent = parent
+    local row, title = controlCard(parent, 56, text)
+    title.Position = UDim2.fromOffset(12, 16)
+    title.Size = UDim2.new(1, -200, 0, 24)
+    local button = createStyledButton(row, "", UDim2.fromOffset(172, 34))
+    button.AnchorPoint = Vector2.new(1, 0)
+    button.Position = UDim2.new(1, -12, 0, 11)
+    local list = Instance.new("Frame")
+    list.Visible = false
+    list.BackgroundTransparency = 1
+    list.Position = UDim2.fromOffset(12, 54)
+    list.Size = UDim2.new(1, -24, 0, 0)
+    list.Parent = row
+    local grid = Instance.new("UIGridLayout")
+    grid.CellSize = UDim2.new(0.5, -4, 0, 34)
+    grid.CellPadding = UDim2.fromOffset(8, 6)
+    grid.FillDirectionMaxCells = 2
+    grid.SortOrder = Enum.SortOrder.LayoutOrder
+    grid.Parent = list
 
-    local baseHeight = 30
-    local optionHeight = 22
-    local optionsHeight = (#options * optionHeight) + 6
-
-    local btn = createStyledButton(row, nil, UDim2.new(1, 0, 0, 24), UDim2.new(0, 0, 0.5, -12), THEME.control, THEME.controlText, 12, Enum.Font.Gotham)
-
-    local listFrame = Instance.new("Frame")
-    listFrame.Visible = false
-    listFrame.BackgroundColor3 = THEME.control
-    listFrame.BorderSizePixel = 0
-    listFrame.Position = UDim2.new(0, 0, 0, baseHeight)
-    listFrame.Size = UDim2.new(1, 0, 0, optionsHeight)
-    listFrame.ZIndex = 20
-    listFrame.Parent = row
-
-    createCorner(listFrame, CONTROL_CORNER_RADIUS)
-
-    local listStroke = Instance.new("UIStroke")
-    listStroke.Thickness = 1
-    listStroke.Color = THEME.stroke
-    listStroke.Parent = listFrame
-
-    local listLayout = Instance.new("UIListLayout")
-    listLayout.Padding = UDim.new(0, 2)
-    listLayout.Parent = listFrame
-
-    local listPad = Instance.new("UIPadding")
-    listPad.PaddingTop = UDim.new(0, 3)
-    listPad.PaddingBottom = UDim.new(0, 3)
-    listPad.PaddingLeft = UDim.new(0, 3)
-    listPad.PaddingRight = UDim.new(0, 3)
-    listPad.Parent = listFrame
-
-    local idx = 1
-    for i, v in ipairs(options) do
-        if v == settings[key] then
-            idx = i
-            break
+    local listHeight = math.ceil(#options / 2) * 40
+    list.Size = UDim2.new(1, -24, 0, listHeight)
+    local index = table.find(options, settings[key]) or 1
+    local optionButtons = {}
+    local function refresh()
+        button.Text = tostring(options[index]) .. (list.Visible and "  ▲" or "  ▼")
+        for i, option in ipairs(optionButtons) do
+            option.Text = (i == index and "✓  " or "") .. tostring(options[i])
+            option:SetAttribute("WinterSelected", i == index)
         end
     end
-
-    local function syncText()
-        btn.Text = text .. ": [ " .. tostring(options[idx]) .. " ]"
+    local function setOpen(open)
+        list.Visible = open
+        row.Size = UDim2.new(1, 0, 0, open and 62 + listHeight or 56)
+        refresh()
     end
-    syncText()
-
-    local expanded = false
-    local function setExpanded(open)
-        expanded = open
-        listFrame.Visible = open
-        row.Size = open and UDim2.new(1, 0, 0, baseHeight + optionsHeight + 2) or UDim2.new(1, 0, 0, baseHeight)
-        btn.Text = (open and "▼ " or "") .. text .. ": [ " .. tostring(options[idx]) .. " ]"
-    end
-
-    dropdownCloseFns[row] = function()
-        setExpanded(false)
-    end
-
-    for i, v in ipairs(options) do
-        local optionBtn = createStyledButton(listFrame, tostring(v), UDim2.new(1, 0, 0, optionHeight), nil, THEME.section, THEME.controlText, 12, Enum.Font.Gotham)
-        optionBtn.ZIndex = 21
-
-        optionBtn.MouseButton1Click:Connect(function()
-            idx = i
-            settings[key] = options[idx]
-            syncText()
+    dropdownCloseFns[row] = function() setOpen(false) end
+    for i, value in ipairs(options) do
+        local option = createStyledButton(list, tostring(value), UDim2.fromOffset(140, 34))
+        option.LayoutOrder = i
+        optionButtons[i] = option
+        option.Activated:Connect(function()
+            index = i
+            settings[key] = value
             saveSettings()
-            if settingHandlers[key] then
-                pcall(settingHandlers[key], settings[key])
-            end
-            setExpanded(false)
+            if settingHandlers[key] then pcall(settingHandlers[key], value) end
+            setOpen(false)
             activeDropdown = nil
         end)
     end
-
-    btn.MouseButton1Click:Connect(function()
-        if activeDropdown and activeDropdown ~= row and dropdownCloseFns[activeDropdown] then
-            dropdownCloseFns[activeDropdown]()
-        end
-
-        if expanded then
-            setExpanded(false)
-            activeDropdown = nil
-        else
-            setExpanded(true)
-            activeDropdown = row
-        end
+    refresh()
+    button.Activated:Connect(function()
+        if activeDropdown and activeDropdown ~= row then dropdownCloseFns[activeDropdown]() end
+        setOpen(not list.Visible)
+        activeDropdown = list.Visible and row or nil
     end)
 end
 
@@ -2810,21 +1951,21 @@ local function createMessageDropdown(parent, text, key, fallback)
     local baseHeight = 30
     local contentHeight = 216
 
-    local btn = createStyledButton(row, text, UDim2.new(1, 0, 0, 24), UDim2.new(0, 0, 0.5, -12), THEME.control, THEME.controlText, 12, Enum.Font.Gotham)
+    local btn = createStyledButton(row, text, UDim2.new(1, 0, 0, 24), UDim2.new(0, 0, 0.5, -12))
 
     local content = Instance.new("Frame")
     content.Visible = false
-    content.BackgroundColor3 = THEME.control
+    content.BackgroundColor3 = THEME.surface
     content.BorderSizePixel = 0
     content.Position = UDim2.new(0, 0, 0, baseHeight)
     content.Size = UDim2.new(1, 0, 0, contentHeight)
     content.Parent = row
 
-    createCorner(content, CONTROL_CORNER_RADIUS)
+    createCorner(content, 9)
 
     local contentStroke = Instance.new("UIStroke")
     contentStroke.Thickness = 1
-    contentStroke.Color = THEME.stroke
+    contentStroke.Color = THEME.edge
     contentStroke.Parent = content
 
     local contentPad = Instance.new("UIPadding")
@@ -2836,10 +1977,10 @@ local function createMessageDropdown(parent, text, key, fallback)
 
     local editor = Instance.new("TextBox")
     editor.Size = UDim2.new(1, 0, 0, 140)
-    editor.BackgroundColor3 = THEME.section
-    editor.TextColor3 = THEME.controlText
-    editor.PlaceholderColor3 = THEME.subtleText
-    editor.Font = Enum.Font.Gotham
+    editor.BackgroundColor3 = THEME.background
+    editor.TextColor3 = THEME.text
+    editor.PlaceholderColor3 = THEME.muted
+    editor.Font = UI_FONT
     editor.TextSize = 12
     editor.ClearTextOnFocus = false
     editor.TextXAlignment = Enum.TextXAlignment.Left
@@ -2848,7 +1989,6 @@ local function createMessageDropdown(parent, text, key, fallback)
     editor.TextWrapped = false
     editor.PlaceholderText = "One message per line (no limit)"
     editor.Parent = content
-    applyTextGlow(editor, GLOW_COLOR, 0.9)
 
     local editorPad = Instance.new("UIPadding")
     editorPad.PaddingTop = UDim.new(0, 6)
@@ -2857,16 +1997,16 @@ local function createMessageDropdown(parent, text, key, fallback)
     editorPad.PaddingRight = UDim.new(0, 8)
     editorPad.Parent = editor
 
-    createCorner(editor, CONTROL_CORNER_RADIUS)
+    createCorner(editor, 9)
 
     local editorStroke = Instance.new("UIStroke")
     editorStroke.Thickness = 1
-    editorStroke.Color = THEME.stroke
+    editorStroke.Color = THEME.edge
     editorStroke.Parent = editor
 
-    local saveBtn = createStyledButton(content, "Save", UDim2.new(0.5, -3, 0, 24), UDim2.new(0, 0, 0, 146), THEME.topBar, THEME.topBarText, 11, Enum.Font.GothamSemibold)
-    local closeBtn = createStyledButton(content, "Close", UDim2.new(0.5, -3, 0, 24), UDim2.new(0.5, 3, 0, 146), THEME.section, THEME.controlText, 11, Enum.Font.GothamSemibold)
-    local nextLineBtn = createStyledButton(content, "Skip To Next Line", UDim2.new(1, 0, 0, 24), UDim2.new(0, 0, 0, 174), THEME.control, THEME.controlText, 11, Enum.Font.GothamSemibold)
+    local saveBtn = createStyledButton(content, "Save", UDim2.new(0.5, -3, 0, 24), UDim2.new(0, 0, 0, 146))
+    local closeBtn = createStyledButton(content, "Close", UDim2.new(0.5, -3, 0, 24), UDim2.new(0.5, 3, 0, 146))
+    local nextLineBtn = createStyledButton(content, "Skip To Next Line", UDim2.new(1, 0, 0, 24), UDim2.new(0, 0, 0, 174))
 
     local currentList = normalizeMessageList(settings[key], defaults[key])
     settings[key] = currentList
@@ -2928,7 +2068,8 @@ local function createMessageDropdown(parent, text, key, fallback)
 end
 
 local function createButton(parent, text, callback)
-    local btn = createStyledButton(parent, text, UDim2.new(0, 104, 0, 23), nil, THEME.topBar, THEME.topBarText, 11, Enum.Font.GothamSemibold)
+    local card = controlCard(parent, 54)
+    local btn = createStyledButton(card, text, UDim2.new(1, -24, 0, 34), UDim2.fromOffset(12, 10))
 
     btn.MouseButton1Click:Connect(function()
         local ok, err = pcall(callback)
@@ -2948,39 +2089,38 @@ local function createSlider(parent, text, key, minVal, maxVal)
     lbl.BackgroundTransparency = 1
     lbl.Size = UDim2.new(1, 0, 0, 16)
     lbl.Position = UDim2.new(0, 0, 0, 0)
-    lbl.Font = Enum.Font.Gotham
+    lbl.Font = UI_FONT
     lbl.TextSize = 12
     lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.TextColor3 = THEME.controlText
+    lbl.TextColor3 = THEME.text
     lbl.Parent = row
-    applyTextGlow(lbl, GLOW_COLOR, 0.88)
 
     local track = Instance.new("Frame")
     track.Size = UDim2.new(1, 0, 0, 8)
     track.Position = UDim2.new(0, 0, 0, 26)
-    track.BackgroundColor3 = THEME.control
+    track.BackgroundColor3 = THEME.surface
     track.BorderSizePixel = 0
     track.Parent = row
 
-    createCorner(track, CONTROL_CORNER_RADIUS)
+    createCorner(track, 9)
 
     local trackStroke = Instance.new("UIStroke")
     trackStroke.Thickness = 1
-    trackStroke.Color = THEME.stroke
+    trackStroke.Color = THEME.edge
     trackStroke.Parent = track
 
     local fill = Instance.new("Frame")
     fill.Size = UDim2.new(0, 0, 1, 0)
-    fill.BackgroundColor3 = THEME.accent
+    fill.BackgroundColor3 = THEME.highlight
     fill.BorderSizePixel = 0
     fill.Parent = track
 
-    createCorner(fill, CONTROL_CORNER_RADIUS)
+    createCorner(fill, 9)
 
     local thumb = Instance.new("Frame")
     thumb.Size = UDim2.new(0, 14, 0, 14)
     thumb.AnchorPoint = Vector2.new(0.5, 0.5)
-    thumb.BackgroundColor3 = THEME.accent
+    thumb.BackgroundColor3 = THEME.highlight
     thumb.BorderSizePixel = 0
     thumb.Position = UDim2.new(0, 0, 0.5, 0)
     thumb.ZIndex = 5
@@ -3046,16 +2186,18 @@ local function createInfoLabel(parent, text)
     local label = Instance.new("TextLabel")
     label.BackgroundTransparency = 1
     label.Size = UDim2.new(1, 0, 0, 16)
-    label.Font = Enum.Font.Gotham
+    label.Font = UI_FONT
     label.TextSize = 12
     label.TextXAlignment = Enum.TextXAlignment.Left
-    label.TextColor3 = THEME.subtleText
+    label.TextColor3 = THEME.muted
     label.TextWrapped = true
     label.AutomaticSize = Enum.AutomaticSize.Y
     label.Text = tostring(text)
     label.Parent = parent
     return label
 end
+
+local handleDonationDelta
 
 local function buildSettingsTabs()
     local boothTab = createTab("Booth", localized("tabBooth"))
@@ -3064,7 +2206,7 @@ local function buildSettingsTabs()
     local webhookTab = createTab("Webhook", localized("tabWebhook"))
     local serverTab = createTab("Server Hop", localized("tabServerHop"))
 
-    local boothSection = createSection(boothTab, localized("boothSection"))
+    local boothSection = boothTab
     createToggle(boothSection, localized("textUpdate"), "textUpdateToggle")
     createDropdown(boothSection, localized("goalBarColor"), "goalBarColor", {"green", "blue", "red", "orange", "purple"})
     local boothTextBox
@@ -3124,9 +2266,10 @@ local function buildSettingsTabs()
     createDropdown(boothSection, localized("boothMovementMode"), "boothMovementMode", {"Teleport", "Walk"})
 
     do
-        local mainSection = createSection(mainTab, localized("mainSection"))
+        local mainSection = mainTab
         createToggle(mainSection, localized("helicopter"), "helicopterEnabled")
         createToggle(mainSection, localized("spin"), "spinSet")
+        createToggle(mainSection, localized("donationJump"), "jumpOnDonation")
         createToggle(mainSection, localized("antiAfk"), "antiAfkToggle")
         createDropdown(mainSection, localized("catalogEmote"), "catalogEmote", ConfigModule.emoteOptions)
         animSpeedSliderUpdate = createSlider(mainSection, localized("animSpeed"), "animSpeedSetting", 1, 100)
@@ -3134,27 +2277,14 @@ local function buildSettingsTabs()
         createToggle(mainSection, localized("animSpeedPerRobux"), "animSpeedPerRobux")
         createTextBox(mainSection, localized("testDonationAmount"), "testDonationAmount", true)
         createButton(mainSection, localized("testDonation"), function()
-            local stat = getRaisedStatObject()
-            local amount = math.max(1, tonumber(settings.testDonationAmount) or 6)
-            if stat and type(stat.Value) == "number" then
-                local before = stat.Value
-                stat.Value += amount
-                if settings.webhookToggle then
-                    sendDonationWebhook(amount, getNearestPlayerInfo())
-                end
-                notify("Test Donation", ("Simulated +%d R$ donation."):format(amount), 3, "test-dono", 1)
-                features.applySpinDonation(amount)
-                if settings.helicopterEnabled then
-                    features.performHelicopterDonationSequence(amount)
-                end
-            else
-                notify("Test Donation", "Raised stat not found.", 3, "test-dono-missing", 1)
-            end
+            local amount = math.max(1, math.floor(tonumber(settings.testDonationAmount) or 6))
+            if handleDonationDelta then handleDonationDelta(amount, getNearestPlayerInfo(), true) end
+            notify("Test Donation", ("Simulated +%d R$ donation."):format(amount), 3, "test-dono", 1)
         end)
     end
 
     do
-        local chatSection = createSection(chatTab, localized("chatSection"))
+        local chatSection = chatTab
         createToggle(chatSection, localized("autoThanks"), "autoThanks")
         createTextBox(chatSection, localized("thanksDelay"), "thanksDelay", true)
         createMessageDropdown(chatSection, localized("thanksMessages"), "thanksMessage", "Thank you")
@@ -3164,14 +2294,14 @@ local function buildSettingsTabs()
     end
 
 do
-    local webhookSection = createSection(webhookTab, localized("webhookSection"))
+    local webhookSection = webhookTab
     createToggle(webhookSection, localized("webhookEnabled"), "webhookToggle")
     createTextBox(webhookSection, localized("webhookUrl"), "webhookBox", false)
     createToggle(webhookSection, localized("notifyPerHop"), "notifyPerHopToggle")
 end
 
 do
-    local serverSection = createSection(serverTab, localized("serverSection"))
+    local serverSection = serverTab
     createToggle(serverSection, localized("autoServerHop"), "serverHopToggle")
     createTextBox(serverSection, localized("serverHopDelay"), "serverHopDelay", true)
     createTextBox(serverSection, localized("minPlayers"), "minPlayerCount", true)
@@ -3195,8 +2325,9 @@ cleanupWorkspaceCollisionModels()
 watchWorkspaceCollisionModelCleanup()
 
 buildSettingsTabs()
-activateTab("Booth")
-main.Visible = true
+shell.selectTab("Main")
+shell.window.Visible = true
+task.defer(reportServerHopArrival)
 
 task.spawn(function()
     task.wait(2)
@@ -3257,15 +2388,18 @@ task.spawn(function()
 end)
 
 local activeDonationListener = nil
+local activeRaisedObject
 local activeDonationVfxListener = nil
 local lastDonationSignature = ""
 local lastDonationHandledAt = 0
 
-local function handleDonationDelta(delta, donorInfo)
+handleDonationDelta = function(delta, donorInfo, fromRaised)
     local amount = math.max(0, tonumber(delta) or 0)
     if amount <= 0 then
         return
     end
+
+    if fromRaised then features.queueDonationJumps(amount) end
 
     local donorName = tostring((donorInfo and donorInfo.name) or (donorInfo and donorInfo.displayName) or LocalPlayer.Name or "Unknown")
     local now = tick()
@@ -3277,7 +2411,6 @@ local function handleDonationDelta(delta, donorInfo)
     lastDonationHandledAt = now
 
     lastDonationTick = tick()
-    markDonationForHopTimer(amount)
 
     if features.addDonationAnimSpeed(amount) then
         if animSpeedSliderUpdate then
@@ -3317,7 +2450,7 @@ local function bindDonationListener()
         return
     end
 
-    if activeDonationListener and activeDonationListener.Parent == raisedObj then
+    if activeDonationListener and activeRaisedObject == raisedObj then
         return
     end
 
@@ -3326,13 +2459,14 @@ local function bindDonationListener()
         activeDonationListener = nil
     end
 
+    activeRaisedObject = raisedObj
     local lastRaised = tonumber(raisedObj.Value) or 0
     activeDonationListener = raisedObj.Changed:Connect(function()
         local current = tonumber(raisedObj.Value) or 0
         local delta = current - lastRaised
         lastRaised = current
         if delta > 0 then
-            handleDonationDelta(delta, getNearestPlayerInfo())
+            handleDonationDelta(delta, getNearestPlayerInfo(), true)
         end
     end)
 
@@ -3446,25 +2580,3 @@ task.spawn(function()
     end
 end)
 
-RunService.RenderStepped:Connect(function()
-    local viewport = getViewportSize()
-    local pos = main.Position
-    local rightMargin = 20
-    local bottomMargin = 20
-    local x = math.clamp(pos.X.Offset, -main.AbsoluteSize.X + 120, viewport.X - rightMargin)
-    local y = math.clamp(pos.Y.Offset, 0, viewport.Y - bottomMargin)
-    main.Position = UDim2.new(pos.X.Scale, x, pos.Y.Scale, y)
-end)
-
-lastViewport = getViewportSize()
-RunService.Heartbeat:Connect(function()
-    local viewport = getViewportSize()
-    if viewport ~= lastViewport then
-        lastViewport = viewport
-        if minimized then
-            main.Position = getBottomRightPosition(46)
-        else
-            applyResponsiveSize(false)
-        end
-    end
-end)
