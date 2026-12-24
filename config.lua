@@ -21,6 +21,7 @@ local Config = {
 		notifyPerHopToggle = false,
 		antiAfkToggle = false,
 		spinSet = false,
+		jumpOnDonation = false,
 		spinSpeedMultiplier = 0.25,
 		serverHopToggle = true,
 		serverHopDelay = 15,
@@ -84,6 +85,36 @@ function Config.create(dependencies)
 	local currentIdleTask
 	local pendingHelicopterRaisedAmount = 0
 	local spinVelocityAccumulator = 0
+	local pendingDonationJumps = 0
+	local jumpWorker
+
+	local function queueDonationJumps(amount)
+		if not settings.jumpOnDonation then return end
+		local count = math.floor(tonumber(amount) or 0)
+		if count <= 0 or count >= math.huge then return end
+		pendingDonationJumps += count
+		if jumpWorker then return end
+		jumpWorker = task.defer(function()
+			while settings.jumpOnDonation and pendingDonationJumps > 0 and LocalPlayer.Parent do
+				local character = LocalPlayer.Character
+				local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+				if humanoid and humanoid.Health > 0 and not humanoid.Sit
+					and humanoid.FloorMaterial ~= Enum.Material.Air then
+					humanoid.Jump = true
+					pendingDonationJumps -= 1
+					task.wait(0.45)
+				else
+					task.wait(0.1)
+				end
+			end
+			pendingDonationJumps = 0
+			jumpWorker = nil
+		end)
+	end
+
+	local function clearDonationJumps()
+		pendingDonationJumps = 0
+	end
 
 	local function setAntiAfkEnabled(enabled)
 		if antiAfkConnection then
@@ -706,6 +737,8 @@ function Config.create(dependencies)
 
 			return {
 				applySpinDonation = applySpinDonation,
+				queueDonationJumps = queueDonationJumps,
+				clearDonationJumps = clearDonationJumps,
 				addDonationAnimSpeed = addDonationAnimSpeed,
 				applySpinState = applySpinState,
 				applyCurrentAnimSpeed = applyCurrentAnimSpeed,
