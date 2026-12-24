@@ -147,7 +147,8 @@ if not uiOk or type(UIModule) ~= "table" or type(UIModule.create) ~= "function" 
     startupFailed(UIModule)
     return
 end
-if not hopOk or type(HopModule) ~= "table" or type(HopModule.new) ~= "function" then
+if not hopOk or type(HopModule) ~= "table" or type(HopModule.new) ~= "function"
+    or type(HopModule.normalizeCount) ~= "function" then
     startupFailed(HopModule)
     return
 end
@@ -419,6 +420,9 @@ local function loadSettings()
 end
 
 loadSettings()
+settings.minPlayerCount = HopModule.normalizeCount(settings.minPlayerCount, defaults.minPlayerCount)
+settings.maxPlayerCount = HopModule.normalizeCount(settings.maxPlayerCount, defaults.maxPlayerCount)
+settings.plusMemberTarget = HopModule.normalizeCount(settings.plusMemberTarget, defaults.plusMemberTarget)
 settings.thanksMessage = normalizeMessageList(settings.thanksMessage, defaults.thanksMessage)
 settings.begMessage = normalizeMessageList(settings.begMessage, defaults.begMessage)
 SharedEnv.PLS_DONO_SETTINGS_SNAPSHOT = deepCopy(settings)
@@ -938,10 +942,7 @@ local function sendDonationWebhook(amount, donorInfo)
 end
 
 local function reportServerHopArrival()
-    local ok, data = pcall(TeleportService.GetLocalPlayerTeleportData, TeleportService)
-    if not ok then return end
-    local arrival = HopModule.takeArrival(data, LocalPlayer.UserId, game.PlaceId, game.JobId, os.time())
-    if not arrival or SharedEnv.PLS_DONO_LAST_REPORTED_HOP == game.JobId then return end
+    if SharedEnv.PLS_DONO_LAST_REPORTED_HOP == game.JobId then return end
     SharedEnv.PLS_DONO_LAST_REPORTED_HOP = game.JobId
     if not settings.notifyPerHopToggle then return end
     local url = tostring(settings.webhookBox or ""):match("%S+")
@@ -1072,6 +1073,27 @@ local function buildBoothText()
     return text
 end
 
+local function buildDonationBoothText()
+    local reactions = {}
+    if settings.spinSet then table.insert(reactions, "the faster I spin") end
+    if settings.helicopterEnabled then table.insert(reactions, "the higher I fly") end
+    if settings.jumpOnDonation then table.insert(reactions, "the more I jump") end
+    if settings.animSpeedPerRobux and settings.catalogEmote ~= "Disabled"
+        and table.find(ConfigModule.emoteOptions, settings.catalogEmote) then
+        table.insert(reactions, "the faster I dance")
+    end
+
+    local message = "the closer I get to my goal"
+    if #reactions == 1 then
+        message = reactions[1]
+    elseif #reactions > 1 then
+        local lastReaction = table.remove(reactions)
+        message = table.concat(reactions, ", ") .. " and " .. lastReaction
+    end
+    return '<font color="#32CD32">The more you donate 💸</font><font color="#FFFFFF">'
+        .. escapeRichTextText(" ----> " .. message .. "!") .. "</font>"
+end
+
 local function buildGoalBarTemplate()
     local current, goal = getGoalProgressSnapshot()
     local raisedText = string.format("Raised: %s / %s", formatBoothNumber(current), formatBoothNumber(goal))
@@ -1127,7 +1149,7 @@ updateBoothTextNow = function(forceApply)
 
     local payload = {
         text = text,
-        textFont = Enum.Font.BuilderSansExtraBold,
+        textFont = settings.boothTextLegacy and Enum.Font.Legacy or Enum.Font.BuilderSansExtraBold,
         richText = true,
         strokeColor = Color3.new(0, 0, 0),
         strokeOpacity = 0,
@@ -1148,6 +1170,8 @@ updateBoothTextNow = function(forceApply)
                 if desc:IsA("TextLabel") then
                     local nameLower = tostring(desc.Name or ""):lower()
                     if nameLower:find("sign", 1, true) or nameLower:find("text", 1, true) then
+                        desc.Font = payload.textFont
+                        desc.RichText = payload.richText
                         desc.Text = text
                     end
                 end
@@ -1180,8 +1204,7 @@ local hop = HopModule.new({
             placeId = choosePlaceId(),
             minimum = settings.minPlayerCount,
             maximum = settings.maxPlayerCount,
-            premiumTarget = settings.plusHopToggle and settings.plusMemberTarget or 0,
-            localIsPremium = LocalPlayer.MembershipType == Enum.MembershipType.Premium,
+            plusTarget = settings.plusHopToggle and settings.plusMemberTarget or 0,
         }
     end,
     fetch = function(placeId, cursor)
@@ -1202,6 +1225,8 @@ local hop = HopModule.new({
                 placeId = job.placeId,
                 userId = LocalPlayer.UserId,
                 sentAt = os.time(),
+                plusTarget = job.plusTarget > 0 and job.plusTarget or nil,
+                recentPlusServers = job.recentPlusServers,
             },
         })
     end,
@@ -1235,6 +1260,50 @@ requestServerHop = function(reason)
     end
     lastHopTick = now
     return serverHopNow(reason)
+end
+
+local function checkPlusServer(recentPlusServers)
+    local target = settings.plusMemberTarget
+    if not settings.plusHopToggle or target <= 0 then return end
+
+    local roster = Players:GetPlayers()
+    local ok, count = pcall(function()
+        local members = 0
+        for _, player in ipairs(roster) do
+            if player ~= LocalPlayer and player.HasRobloxSubscription then
+                members += 1
+            end
+        end
+        return members
+    end)
+    if not ok then
+        notify("Plus Hop", "Roblox Plus status is unavailable in this client.", 5, "plus-unavailable", 5)
+        return
+    end
+    local otherPlayers = #roster - 1
+    local inRange = otherPlayers >= settings.minPlayerCount and otherPlayers <= settings.maxPlayerCount
+    if count >= target and inRange then
+        notify("Plus Hop", ("Found %d Roblox Plus members. Staying here."):format(count), 4, "plus-match", 3)
+        return
+    end
+
+    if serverHopNow("plus-hop", recentPlusServers) then
+        local message = inRange and ("Found %d of %d Roblox Plus members. Looking for another server."):format(count, target)
+            or ("Server population changed. Looking for %d–%d players."):format(settings.minPlayerCount, settings.maxPlayerCount)
+        notify("Plus Hop", message, 4, "plus-search", 3)
+    end
+end
+
+local function handleServerHopArrival()
+    local ok, data = pcall(TeleportService.GetLocalPlayerTeleportData, TeleportService)
+    if not ok then return end
+    local arrival = HopModule.takeArrival(data, LocalPlayer.UserId, game.PlaceId, game.JobId, os.time())
+    if not arrival then return end
+
+    if type(arrival.plusTarget) == "number" and arrival.plusTarget > 0 and settings.plusHopToggle then
+        task.delay(4, checkPlusServer, arrival.recentPlusServers)
+    end
+    reportServerHopArrival()
 end
 
 findOwnedBoothSlot = function(boothUiFolder)
@@ -1662,6 +1731,7 @@ local function getCharacterHumanoidRoot()
 end
 
 local function applyGoalBarTemplateIfActive()
+    if settings.boothTextLegacy then return false end
     local currentText = tostring(settings.customBoothText or "")
     if currentText == "" or currentText:find("%$BAR") ~= nil or currentText:find("GOAL") ~= nil or currentText:find("goal") ~= nil then
         local generated = buildGoalBarTemplate()
@@ -1784,33 +1854,25 @@ settingHandlers = {
         hopTimerResetTick = tick()
     end,
     minPlayerCount = function(value)
-        local minVal = math.max(1, tonumber(value) or 23)
-        settings.minPlayerCount = minVal
-        if tonumber(settings.maxPlayerCount or 24) < minVal then
-            settings.maxPlayerCount = minVal
-        end
+        settings.minPlayerCount = HopModule.normalizeCount(value, defaults.minPlayerCount)
         saveSettings()
     end,
     maxPlayerCount = function(value)
-        local maxVal = math.max(1, tonumber(value) or 24)
-        if maxVal < tonumber(settings.minPlayerCount or 23) then
-            settings.minPlayerCount = maxVal
-        end
-        settings.maxPlayerCount = maxVal
+        settings.maxPlayerCount = HopModule.normalizeCount(value, defaults.maxPlayerCount)
         saveSettings()
     end,
     plusMemberTarget = function(value)
-        settings.plusMemberTarget = math.max(0, tonumber(value) or 3)
+        settings.plusMemberTarget = HopModule.normalizeCount(value, defaults.plusMemberTarget)
         saveSettings()
     end,
     plusHopToggle = function(value, userInitiated)
         settings.plusHopToggle = value == true
         saveSettings()
-        if userInitiated and settings.plusHopToggle then requestServerHop("plus-hop") end
+        if userInitiated and settings.plusHopToggle then checkPlusServer() end
     end,
-    vcServerHopToggle = function(value)
-        if value then
-            serverHopNow("vc-server-hop-toggle")
+    vcServerHopToggle = function(value, userInitiated)
+        if value and userInitiated then
+            requestServerHop("vc-server-hop-toggle")
         end
     end,
 }
@@ -2249,18 +2311,19 @@ local function buildSettingsTabs()
     local boothSection = boothTab
     section(boothSection, "Booth Text")
     local boothTextBox = createPlainTextBox(boothSection, localized("boothTextPlaceholder"), "customBoothText", 68, true, true)
-    local function applyBoothEdit(text)
+    local function applyBoothEdit(text, useLegacyFont)
         if #text > 221 then
             notify("Booth Text", "Use 221 characters or fewer.", 4, "booth-text-limit", 1)
             return
         end
         settings.customBoothText = text
+        settings.boothTextLegacy = useLegacyFont == true
+        boothTextBox.Text = text
         saveSettings()
         suppressBoothTextAutoApply = false
         SharedEnv.PLS_DONO_BOOTH_TEXT_SUPPRESS = false
         local sent, mode = updateBoothTextNow(true)
         if sent then
-            boothTextBox.Text = text
             rejoinAfterUserBoothUpdate()
         elseif mode == "local-preview-only" then
             notify("Booth Text", "Saved locally. The update could not be sent.", 4, "booth-text-preview", 2)
@@ -2268,7 +2331,12 @@ local function buildSettingsTabs()
             notify("Booth Text", "Could not update booth text.", 4, "booth-text-fail", 2)
         end
     end
-    createButton(boothSection, "Update & Rejoin", function() applyBoothEdit(boothTextBox.Text) end)
+    createButton(boothSection, "Update & Rejoin", function()
+        applyBoothEdit(boothTextBox.Text, settings.boothTextLegacy and boothTextBox.Text == settings.customBoothText)
+    end)
+    createButton(boothSection, "Refresh Text", function()
+        applyBoothEdit(buildDonationBoothText(), true)
+    end)
     createToggle(boothSection, localized("textUpdate"), "textUpdateToggle")
     createInfoLabel(boothSection, localized("boothTextTokens"))
 
@@ -2302,8 +2370,15 @@ local function buildSettingsTabs()
         createTextBox(mainSection, localized("testDonationAmount"), "testDonationAmount", true)
         createButton(mainSection, localized("testDonation"), function()
             local amount = math.max(1, math.floor(tonumber(settings.testDonationAmount) or 6))
-            if handleDonationDelta then handleDonationDelta(amount, getNearestPlayerInfo(), true) end
-            notify("Test Donation", ("Simulated +%d R$ donation."):format(amount), 3, "test-dono", 1)
+            amount = amount < math.huge and amount or 6
+            local jumps = features.queueDonationJumps(amount)
+            local jumpStatus = jumps > 0 and ("Queued %d jump%s."):format(jumps, jumps == 1 and "" or "s")
+                or "Turn on 1R$ = +1 Jump to test jumping."
+            if jumps > 0 and settings.helicopterEnabled then
+                jumpStatus ..= " Jumping after the flight."
+            end
+            notify("Test Donation", ("Simulated +%d R$. %s"):format(amount, jumpStatus), 4, "test-dono", 1)
+            if handleDonationDelta then handleDonationDelta(amount, nil, true) end
         end)
     end
 
@@ -2361,7 +2436,7 @@ if not tabsOk then
 end
 shell.selectTab("Main")
 shell.reveal(startupGui)
-task.defer(reportServerHopArrival)
+task.defer(handleServerHopArrival)
 
 task.spawn(function()
     task.wait(2)
@@ -2427,24 +2502,23 @@ local activeDonationVfxListener = nil
 local lastDonationSignature = ""
 local lastDonationHandledAt = 0
 
-handleDonationDelta = function(delta, donorInfo, fromRaised)
+handleDonationDelta = function(delta, donorInfo, isTest)
     local amount = math.max(0, tonumber(delta) or 0)
     if amount <= 0 then
         return
     end
 
-    if fromRaised then features.queueDonationJumps(amount) end
-
-    local donorName = tostring((donorInfo and donorInfo.name) or (donorInfo and donorInfo.displayName) or LocalPlayer.Name or "Unknown")
-    local now = tick()
-    local signature = donorName .. ":" .. tostring(amount)
-    if signature == lastDonationSignature and now - lastDonationHandledAt < 1 then
-        return
+    if not isTest then
+        local donorName = tostring((donorInfo and donorInfo.name) or (donorInfo and donorInfo.displayName) or LocalPlayer.Name or "Unknown")
+        local now = tick()
+        local signature = donorName .. ":" .. tostring(amount)
+        if signature == lastDonationSignature and now - lastDonationHandledAt < 1 then
+            return
+        end
+        lastDonationSignature = signature
+        lastDonationHandledAt = now
+        lastDonationTick = now
     end
-    lastDonationSignature = signature
-    lastDonationHandledAt = now
-
-    lastDonationTick = tick()
 
     if features.addDonationAnimSpeed(amount) then
         if animSpeedSliderUpdate then
@@ -2459,6 +2533,8 @@ handleDonationDelta = function(delta, donorInfo, fromRaised)
     if settings.helicopterEnabled then
         features.performHelicopterDonationSequence(amount)
     end
+
+    if isTest then return end
 
     if settings.webhookToggle then
         sendDonationWebhook(amount, donorInfo or getNearestPlayerInfo())
@@ -2495,12 +2571,13 @@ local function bindDonationListener()
 
     activeRaisedObject = raisedObj
     local lastRaised = tonumber(raisedObj.Value) or 0
-    activeDonationListener = raisedObj.Changed:Connect(function()
-        local current = tonumber(raisedObj.Value) or 0
+    activeDonationListener = raisedObj.Changed:Connect(function(value)
+        local current = tonumber(value) or tonumber(raisedObj.Value) or 0
         local delta = current - lastRaised
         lastRaised = current
         if delta > 0 then
-            handleDonationDelta(delta, getNearestPlayerInfo(), true)
+            features.queueDonationJumps(delta)
+            handleDonationDelta(delta, getNearestPlayerInfo())
         end
     end)
 
