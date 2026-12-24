@@ -149,7 +149,7 @@ if not uiOk or type(UIModule) ~= "table" or type(UIModule.create) ~= "function" 
 end
 if not hopOk or type(HopModule) ~= "table" or type(HopModule.new) ~= "function"
     or type(HopModule.normalizeCount) ~= "function" then
-    startupFailed(HopModule)
+    startupFailed(hopOk and "pls_dono_hop.lua is out of date. Use the matching module or the standalone build." or HopModule)
     return
 end
 
@@ -420,6 +420,7 @@ local function loadSettings()
 end
 
 loadSettings()
+settings.jumpOnDonation = settings.jumpOnDonation == true
 settings.minPlayerCount = HopModule.normalizeCount(settings.minPlayerCount, defaults.minPlayerCount)
 settings.maxPlayerCount = HopModule.normalizeCount(settings.maxPlayerCount, defaults.maxPlayerCount)
 settings.plusMemberTarget = HopModule.normalizeCount(settings.plusMemberTarget, defaults.plusMemberTarget)
@@ -1677,6 +1678,8 @@ local function createToggle(parent, text, key)
     end)
 end
 
+local pendingDonationJumps = 0
+local jumpWorker
 local featuresOk, features = pcall(function()
     return ConfigModule.create({
         LocalPlayer = LocalPlayer,
@@ -1686,6 +1689,7 @@ local featuresOk, features = pcall(function()
         end,
         getBoothTargetCFrameForStand = getBoothTargetCFrameForStand,
         sendChatMessage = sendChatMessage,
+        isDonationJumpActive = function() return jumpWorker ~= nil end,
     })
 end)
 if not featuresOk then
@@ -1696,8 +1700,6 @@ end
 
 local requiredFeatureMethods = {
     "applySpinDonation",
-    "queueDonationJumps",
-    "clearDonationJumps",
     "addDonationAnimSpeed",
     "applyCurrentAnimSpeed",
     "applySpinState",
@@ -1719,6 +1721,54 @@ for _, methodName in ipairs(requiredFeatureMethods) do
         startupFailed("Config module is missing " .. methodName)
         return
     end
+end
+
+local function queueDonationJumps(amount)
+    if not settings.jumpOnDonation then return 0 end
+    local count = math.floor(tonumber(amount) or 0)
+    if not (count > 0 and count < math.huge) then return 0 end
+    pendingDonationJumps += count
+    if jumpWorker then return count end
+
+    jumpWorker = task.defer(function()
+        local jumping = Enum.HumanoidStateType.Jumping
+        local air = Enum.Material.Air
+        while settings.jumpOnDonation and pendingDonationJumps > 0 and LocalPlayer.Parent do
+            local character = LocalPlayer.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local root = humanoid and humanoid.RootPart
+            if not features.isHelicopterBusy() and root and not root.Anchored
+                and humanoid.Health > 0 and not humanoid.Sit and not humanoid.PlatformStand
+                and humanoid.FloorMaterial ~= air and humanoid:GetState() ~= jumping
+                and humanoid:GetStateEnabled(jumping) then
+                -- Older config modules cancel vertical motion during helicopter idle.
+                if not features.preservesDonationJumpVelocity and settings.helicopterEnabled then
+                    features.stopHelicopterIdleTask()
+                end
+                humanoid:ChangeState(jumping)
+                if humanoid:GetState() == jumping then
+                    pendingDonationJumps -= 1
+                    task.wait(0.45)
+                    while LocalPlayer.Parent and LocalPlayer.Character == character and humanoid.Health > 0
+                        and humanoid.FloorMaterial == air and not features.isHelicopterBusy() do
+                        task.wait(0.1)
+                    end
+                    continue
+                end
+                if not features.preservesDonationJumpVelocity and settings.helicopterEnabled then
+                    features.startHelicopterIdleMode()
+                end
+            end
+            task.wait(0.1)
+        end
+        jumpWorker = nil
+        pendingDonationJumps = 0
+        if not features.preservesDonationJumpVelocity and settings.helicopterEnabled and LocalPlayer.Parent
+            and not features.isHelicopterBusy() then
+            features.startHelicopterIdleMode()
+        end
+    end)
+    return count
 end
 
 print("[PLS DONATE] Config module connected successfully.")
@@ -1842,7 +1892,7 @@ settingHandlers = {
         saveSettings()
     end,
     jumpOnDonation = function(enabled)
-        if not enabled then features.clearDonationJumps() end
+        if not enabled then pendingDonationJumps = 0 end
     end,
     spinSet = function()
         if not settings.spinSet then
@@ -2371,7 +2421,7 @@ local function buildSettingsTabs()
         createButton(mainSection, localized("testDonation"), function()
             local amount = math.max(1, math.floor(tonumber(settings.testDonationAmount) or 6))
             amount = amount < math.huge and amount or 6
-            local jumps = features.queueDonationJumps(amount)
+            local jumps = queueDonationJumps(amount)
             local jumpStatus = jumps > 0 and ("Queued %d jump%s."):format(jumps, jumps == 1 and "" or "s")
                 or "Turn on 1R$ = +1 Jump to test jumping."
             if jumps > 0 and settings.helicopterEnabled then
@@ -2576,7 +2626,7 @@ local function bindDonationListener()
         local delta = current - lastRaised
         lastRaised = current
         if delta > 0 then
-            features.queueDonationJumps(delta)
+            queueDonationJumps(delta)
             handleDonationDelta(delta, getNearestPlayerInfo())
         end
     end)
