@@ -108,6 +108,7 @@ local function styleButton(btn)
         btn.AutoButtonColor = false
         btn.Font = UI_FONT
         btn.TextSize = math.clamp(btn.TextSize, 15, 17)
+        btn.TextColor3 = UI_COLORS.text
         local function baseColor()
             return buttonUsesActiveColor(btn) and UI_COLORS.active or UI_COLORS.surface
         end
@@ -305,7 +306,7 @@ function UI.create(root)
     gradient.Color = ColorSequence.new(UI_COLORS.titleTop, UI_COLORS.titleBottom)
     gradient.Rotation = 90
     gradient.Parent = header
-    local title = label(header, "❄ PLS DONATE ❄", 18)
+    local title = label(header, "PLS DONATE 💸 | @happily misread on tiktok", 18)
     title.Position = UDim2.fromOffset(46, 0)
     title.Size = UDim2.new(1, -60, 1, 0)
 
@@ -515,10 +516,11 @@ function UI.create(root)
     noticeText.Size = UDim2.new(1, -24, 0, 34)
     noticeText.TextWrapped = true
     local noticeTween
-    local function showHopStatus(message)
+    local function showHopStatus(message, mode)
         if noticeTween then noticeTween:Cancel() end
         if message then
             noticeText.Text = message
+            noticeTitle.Text = mode == "rejoin" and "BOOTH UPDATE" or "SERVER HOP RETRIER"
             notice.Visible = true
         end
         local motion = TweenService:Create(notice, TweenInfo.new(0.22, Enum.EasingStyle.Quad), {GroupTransparency = message and 0 or 1})
@@ -528,7 +530,26 @@ function UI.create(root)
         end)
         motion:Play()
     end
-    return {window = window, createTab = createTab, selectTab = selectTab, showHopStatus = showHopStatus}
+    local function reveal(loader)
+        window.Visible = true
+        if not loader then return end
+        local card = loader:FindFirstChild("LoadingCard")
+        if not card then loader:Destroy(); return end
+        local finalSize = UDim2.fromOffset(620 * scale.Scale, 500 * scale.Scale)
+        local finalPosition = UDim2.new(0, 12 + finalSize.X.Offset / 2, 1, -12 - finalSize.Y.Offset / 2)
+        window.Visible = false
+        local animation = TweenService:Create(card, TweenInfo.new(0.36, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = finalSize,
+            Position = finalPosition,
+            GroupTransparency = 0.28,
+        })
+        animation.Completed:Once(function()
+            window.Visible = true
+            loader:Destroy()
+        end)
+        animation:Play()
+    end
+    return {window = window, createTab = createTab, selectTab = selectTab, showHopStatus = showHopStatus, reveal = reveal}
 end
 
 UI.colors = UI_COLORS
